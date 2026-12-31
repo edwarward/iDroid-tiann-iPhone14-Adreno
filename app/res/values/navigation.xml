@@ -15,15 +15,27 @@
     <string name="nav_enable_assist">Enable iOS AssistiveTouch</string>
     <string name="nav_control_hint">Tap for Control Center, hold for Notification Center</string>
     <string name="nav_title">Guest quick actions</string>
-    <string name="nav_detail">AssistiveTouch, Wi-Fi, location and guest controls</string>
+    <string name="nav_detail">Home screen, app switcher, notifications and more</string>
     <string name="nav_button">Floating quick actions button</string>
-    <string name="nav_button_detail">Tap to open guest quick actions. Hold to go Home in iOS. Drag to move the button.</string>
+    <string name="nav_button_detail">Tap for quick actions or hold for Home. Drag the button or menu to a corner. Tap the grid to switch layouts.</string>
+    <string name="nav_layout_hint">Tap to switch system or hold to change the layout</string>
     <string name="nav_confirm_restart">Restart the current iOS guest?</string>
+    <string name="nav_home">Home screen</string>
+    <string name="nav_notifications">Notification Center</string>
+    <string name="nav_layout">Panel layout</string>
+    <string name="nav_layout_tip">Choose a layout here or tap the four squares on the panel to cycle through layouts.</string>
+    <string name="nav_layout_help">Tap a layout to save it. On iPhone, tap the four squares to cycle through layouts. Drag the panel to any corner.</string>
+    <string name="nav_layout_columns">2 columns  ·  %1$d + %2$d buttons</string>
+    <string name="nav_layout_rows">2 rows  ·  %1$d + %2$d buttons</string>
+    <string name="nav_layout_row">1 row of %1$d buttons</string>
+    <string name="nav_layout_column">1 column of %1$d buttons</string>
+    <string name="nav_layout_selected">✓  %1$s</string>
+    <string name="nav_layout_size">%1$d × %2$d</string>
     <string name="nav_back">Back</string>
     <string name="nav_switcher">App Switcher</string>
     <string name="nav_output">Android media output</string>
-    <string name="nav_pin">Pin screen (block Android gestures)</string>
-    <string name="nav_unpin">Unpin screen</string>
+    <string name="nav_pin">Pin iOS in full screen</string>
+    <string name="nav_unpin">Restore the iOS view</string>
     <string name="nav_pin_unavailable">Enable App Pinning in Android Security settings first</string>
     <string name="companion_auto_float">Open Apple Watch with iPhone</string>
     <string name="companion_auto_float_detail">Float the watch when iPhone starts. Running both systems uses more memory and battery.</string>
@@ -47,4 +59,5 @@
     <string name="companion_pip_failed">Picture-in-picture is unavailable. Check the Android permission for iDroid.</string>
     <string name="companion_alarms">Sync new Apple Watch alarms</string>
     <string name="companion_alarms_detail">Restart both systems and open both alarm lists. While connected, new one-time alarms sync time, switches and deletions. Stopping one during the first minute can stop both. Snooze stays local. Both may still ring after a disconnect.</string>
+    <string name="nav_pin_detail">The pin hides system bars and FPS and directs side swipes to iOS. Tap again to restore your view. Android system gestures remain available.</string>
 </resources>

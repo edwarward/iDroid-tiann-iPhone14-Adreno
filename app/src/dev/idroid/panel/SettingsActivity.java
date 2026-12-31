@@ -867,13 +867,12 @@ public final class SettingsActivity extends Activity {
             summaryRes = Device.current(this) == Device.PAD
                     ? R.string.share_detail_pad : R.string.share_detail;
         else if (titleRes == R.string.ipa_history) summaryRes = R.string.ipa_history_detail;
-        else if (titleRes == R.string.nav_title) summaryRes = R.string.nav_detail;
         else if (titleRes == R.string.nav_button) summaryRes = R.string.nav_button_detail;
+        else if (titleRes == R.string.nav_layout) summaryRes = R.string.nav_layout_tip;
         else if (titleRes == R.string.clip_title) summaryRes = R.string.clip_detail;
         else if (titleRes == R.string.net_check) summaryRes = R.string.net_check_detail;
         else if (titleRes == R.string.settings_camera) summaryRes = R.string.settings_camera_detail;
         else if (titleRes == R.string.camera_wide) summaryRes = R.string.camera_wide_detail;
-        else if (titleRes == R.string.settings_beta) summaryRes = R.string.settings_beta_detail;
         else if (titleRes == R.string.settings_performance) summaryRes = R.string.settings_performance_detail;
         else if (titleRes == R.string.settings_feedback) summaryRes = R.string.settings_feedback_detail;
         else if (titleRes == R.string.settings_logs) summaryRes = R.string.settings_logs_detail;
@@ -1052,31 +1051,6 @@ public final class SettingsActivity extends Activity {
             indexSetting(R.string.phone_display,
                     "phone screen display resolution 屏幕 显示 分辨率", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.phone_zoom,
-                    "zoom points display size resolution 缩放 显示大小 分辨率", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.phone_quality,
-                    "quality render scale resolution 画质 渲染 分辨率", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.phone_immersive,
-                    "tall screen immersive tall screen aspect black bars vertical room "
-                            + searchTranslations(R.string.phone_immersive_detail),
-                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.phone_pixel_perfect,
-                    "pixel perfect alignment 像素 精确 对齐", Page.DISPLAY,
-                    R.drawable.ic_ui_home_display, indigo);
-            indexSetting(R.string.settings_dynamic_island,
-                    "dynamic island notch cutout live activity 灵动岛 刘海 遮挡 实时活动 "
-                            + searchTranslations(R.string.settings_dynamic_island_off,
-                                    R.string.settings_dynamic_island_activities, R.string.settings_dynamic_island_always),
-                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
-            String islandTitle = getString(R.string.settings_dynamic_island);
-            for (int islandRes : new int[] {R.string.settings_dynamic_island_off,
-                    R.string.settings_dynamic_island_activities, R.string.settings_dynamic_island_always}) {
-                indexOption(getString(islandRes), Page.DISPLAY, islandTitle,
-                        "dynamic island notch " + searchTranslations(islandRes),
-                        R.drawable.ic_ui_home_display, indigo);
-            }
             indexSetting(R.string.settings_lock_screen,
                     "lock screen cover sheet passcode wake sleep side button return entry "
                             + "锁屏 锁定 密码 唤醒 返回 进入 鎖定畫面 密碼",
@@ -1101,17 +1075,19 @@ public final class SettingsActivity extends Activity {
                     "display resolution scale dpi 1920 1600 1440 1280 gpu 分辨率 缩放 显示",
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
         }
-        indexSetting(R.string.settings_refresh,
-                "refresh hz 120hz 90hz 60hz 30hz pro motion 刷新率 高刷 卡顿 自动 限帧 "
-                        + searchTranslations(R.string.settings_refresh_auto,
-                                R.string.settings_refresh_60, R.string.settings_refresh_30),
-                Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
-        String refreshTitle = getString(R.string.settings_refresh);
-        for (Gpu.RefreshMode mode : Gpu.RefreshMode.values()) {
-            indexOption(getString(mode.label), Page.DISPLAY, refreshTitle,
-                    "refresh display screen hz " + searchTranslations(mode.label)
-                            + " " + searchTranslations(mode.detail),
-                    R.drawable.ic_ui_home_display, indigo);
+        if (!phone) {
+            indexSetting(R.string.settings_refresh,
+                    "refresh hz 144hz 120hz 90hz 60hz 30hz pro motion 刷新率 高刷 卡顿 自动 限帧 "
+                            + searchTranslations(R.string.settings_refresh_auto,
+                                    R.string.settings_refresh_60, R.string.settings_refresh_30),
+                    Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            String refreshTitle = getString(R.string.settings_refresh);
+            for (Gpu.RefreshMode mode : Gpu.RefreshMode.supported(this)) {
+                indexOption(getString(mode.label), Page.DISPLAY, refreshTitle,
+                        "refresh display screen hz " + searchTranslations(mode.label)
+                                + " " + searchTranslations(mode.detail),
+                        R.drawable.ic_ui_home_display, indigo);
+            }
         }
         if (Gpu.cpuChosen(this)) {
             indexSetting(R.string.settings_cpu_rendering,
@@ -1121,7 +1097,7 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_performance,
                 "performance overlay fps frame rate 性能 浮层 帧率", Page.DISPLAY,
                 R.drawable.ic_ui_home_display, indigo);
-        if (Gpu.carriesBundledDriver(this)) {
+        if (Device.current(this) != Device.PHONE && Gpu.carriesBundledDriver(this)) {
             List<Gpu.DriverMode> modes = Gpu.driverModes(this);
             boolean panvk = modes.contains(Gpu.DriverMode.PANVK);
             StringBuilder words = new StringBuilder("gpu driver vulkan 显卡 驱动 系统 自动");
@@ -1165,11 +1141,14 @@ public final class SettingsActivity extends Activity {
         if (available(Page.CONTROLS)) {
             if (phone) {
                 indexSetting(R.string.nav_title,
-                        "quick actions floating navigation 快捷操作 悬浮导航", Page.CONTROLS,
+                        "quick actions floating navigation home inicio adelantar adelante control captura rotación bloquear giro layout cuadrícula 快捷操作 悬浮导航 主屏幕 布局", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.nav_button,
                         "quick button floating ball 快捷按钮 悬浮球", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.nav_layout,
+                        "panel color tamaño opacidad transparencia botones size opacity fila columna filas columnas cuadrícula layout rows columns 1x10 10x1 2x5 5x2 行 列 布局", Page.CONTROLS,
+                        R.drawable.nav_layout, purple);
                 if (Device.WATCH.installed(this))
                     indexSetting(R.string.companion_alarms,
                             "watchOS Apple Watch alarms 手表 闹钟", Page.CONTROLS,
@@ -1199,7 +1178,10 @@ public final class SettingsActivity extends Activity {
                 indexSetting(R.string.settings_right_edge_home,
                         "right edge back gesture home 右边缘 返回 手势 主屏幕", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
-                indexSetting(R.string.settings_pin_screen,
+                indexRaw(QuickLabel.VIP.in(this),
+                        "VIP iOS fullscreen chincheta fijar pantalla completa barras inmersivo 全屏", Page.CONTROLS,
+                        R.drawable.nav_pin, purple);
+                if (Build.VERSION.SDK_INT < 37) indexSetting(R.string.settings_pin_screen,
                         "pin screen lock task block gestures 固定屏幕 屏蔽手势", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.stop_on_remove,
@@ -1354,20 +1336,11 @@ public final class SettingsActivity extends Activity {
         }
 
         // ABOUT
-        indexSetting(R.string.settings_update,
-                "update version release download ota 检查更新 版本 升级 下载", Page.ABOUT,
-                R.drawable.ic_ui_home_update, orange);
-        indexSetting(R.string.settings_beta,
-                "beta test pre release 测试版 预览版", Page.ABOUT,
-                R.drawable.ic_ui_home_update, orange);
         indexSetting(R.string.about_site,
                 "website site web 网站 官网", Page.ABOUT,
                 R.drawable.ic_ui_home_update, orange);
         indexSetting(R.string.about_source,
                 "source code github 源代码 源码 仓库", Page.ABOUT,
-                R.drawable.ic_ui_home_update, orange);
-        indexSetting(R.string.about_releases,
-                "releases versions download 所有版本 发布 下载", Page.ABOUT,
                 R.drawable.ic_ui_home_update, orange);
         indexSetting(R.string.settings_licenses,
                 "licenses open source 许可证 开源", Page.LICENSES,
@@ -1582,50 +1555,17 @@ public final class SettingsActivity extends Activity {
                     });
         }
         Device current = Device.current(this);
-        TextView phoneZoomDetail = null;
-        PhoneDisplay phoneDisplay = null;
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
-            android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
-            phoneDisplay = display;
+            PhoneDisplay phoneDisplay = Gpu.PHONE_DISPLAY;
             LinearLayout screen = group(getString(R.string.phone_display));
-            phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
-                    v -> chooseDisplay(prefs, display, true));
-            row(screen, getString(R.string.phone_quality), qualityLabel(display),
-                    v -> chooseDisplay(prefs, display, false));
-            ui.switchRow(screen, getString(R.string.phone_immersive),
-                    getString(R.string.phone_immersive_detail),
-                    prefs.getBoolean(PhoneDisplay.IMMERSIVE, false),
-                    (button, checked) -> {
-                        prefs.edit().putBoolean(PhoneDisplay.IMMERSIVE, checked).apply();
-                        hint = getString(R.string.phone_next_boot);
-                        render();
-                    });
-            // The default is worth knowing only while these still are; a choice just made says what it takes.
-            ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
-            ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),
-                    getString(R.string.phone_pixel_perfect_detail),
-                    prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
-                    (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
+            row(screen, getString(R.string.phone_quality), phoneDisplay.mode() + " · 2×", null);
+            Gpu.RefreshMode selected = Gpu.RefreshMode.current(this);
+            ui.row(screen, getString(R.string.settings_refresh), getString(selected.label),
+                    R.string.settings_refresh_help, v -> chooseRefreshMode(selected));
+            // Keep the tested iPhone 14 geometry. Neither 1:1 cropping nor a
+            // Dynamic Island inset should change it from the settings screen.
             android.content.SharedPreferences panelPrefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String islandLabel = getString(R.string.settings_dynamic_island);
-            String[] islands = {getString(R.string.settings_dynamic_island_off),
-                    getString(R.string.settings_dynamic_island_activities),
-                    getString(R.string.settings_dynamic_island_always)};
-            String[] islandModes = {"off", "activities", "always"};
-            int islandNow = Math.max(0, java.util.Arrays.asList(islandModes)
-                    .indexOf(panelPrefs.getString(Kernel.DYNAMIC_ISLAND, "off")));
-            LinearLayout islandGroup = group(null);
-            row(islandGroup, islandLabel, islands[islandNow], v -> {
-                ui.choose(islandLabel, islands, islandNow, which -> {
-                    if (which == islandNow) return;
-                    panelPrefs.edit().putString(Kernel.DYNAMIC_ISLAND, islandModes[which]).apply();
-                    render();
-                });
-            });
-            ui.footer(islandGroup, getString(R.string.settings_dynamic_island_detail));
             ui.switchRow(group(null), getString(R.string.settings_lock_screen),
                     getString(R.string.settings_lock_screen_detail),
                     panelPrefs.getBoolean(LockScreen.LOCK_PREF, false),
@@ -1655,7 +1595,7 @@ public final class SettingsActivity extends Activity {
                     });
         }
         Gpu.RefreshMode refresh = Gpu.RefreshMode.current(this);
-        LinearLayout rate = group(null);
+        LinearLayout rate = current == Device.PHONE ? null : group(null);
         if (current == Device.MAC) {
             boolean desktopOverride = MacDesktopPrefs.load(this).enabled;
             Device.MacOrientation macOrientation = Device.MacOrientation.current(this);
@@ -1686,24 +1626,17 @@ public final class SettingsActivity extends Activity {
                 if (rowView.getChildCount() > 1) rowView.getChildAt(1).setVisibility(View.GONE);
             }
         }
-        ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
-                R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
-        ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
+        if (rate != null) {
+            ui.row(rate, getString(R.string.settings_refresh), getString(refresh.detail),
+                    R.string.settings_refresh_help, v -> chooseRefreshMode(refresh));
+            ui.footer(rate, current.words(getString(R.string.display_next_boot)));
+        }
         if (Gpu.cpuChosen(this)) {
             // Chosen in the guide, where the GPU could not draw for iOS: turned off from here.
-            final TextView zoomDetail = phoneZoomDetail;
-            final PhoneDisplay zoomDisplay = phoneDisplay;
             LinearLayout cpu = group(null);
             ui.switchRow(cpu, getString(R.string.settings_cpu_rendering),
                     Device.current(this).words(getString(R.string.settings_cpu_rendering_detail)).toString(), true,
-                    (button, checked) -> {
-                        Gpu.chooseCpu(this, checked);
-                        if (zoomDetail != null && zoomDisplay != null) {
-                            zoomDetail.setText(pointsLabel(zoomDisplay.requestedWidth, zoomDisplay));
-                        }
-                    });
-            // What it takes on an iPhone: 2x (Kernel.boot) and Reduce Transparency
-            // (Locales.reduceTransparency); the quality row above stays the GPU's.
+                    (button, checked) -> Gpu.chooseCpu(this, checked));
             ui.footer(cpu, Device.current(this) == Device.PHONE ? getString(R.string.settings_cpu_rendering_lighter)
                     : Device.current(this).words(getString(R.string.display_next_boot)));
         }
@@ -1711,7 +1644,7 @@ public final class SettingsActivity extends Activity {
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
                 (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
-        if (Gpu.carriesBundledDriver(this)) {
+        if (Device.current(this) != Device.PHONE && Gpu.carriesBundledDriver(this)) {
             List<Gpu.DriverMode> modes = Gpu.driverModes(this);
             Gpu.DriverMode driver = Gpu.DriverMode.current(this);
             if (!modes.contains(driver)) driver = Gpu.DriverMode.AUTO;
@@ -1733,7 +1666,7 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         LinearLayout g = current == Device.MAC ? null : group(null);
         if (current == Device.PHONE) {
-            row(g, getString(R.string.nav_title), getString(R.string.nav_detail), v -> {
+            row(g, getString(R.string.nav_title), QuickLabel.ACTIONS.in(this), v -> {
                 startActivity(new android.content.Intent(this, MainActivity.class)
                         .setAction(GuestQuickActions.ACTION)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
@@ -1744,6 +1677,9 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(g, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
+            row(g, getString(R.string.nav_layout), QuickLabel.STYLE_HINT.in(this),
+                    v -> GuestQuickActions.chooseLayout(this, prefs));
+            ui.footer(g, QuickLabel.GUIDE.in(this));
         }
         if (current == Device.PHONE && Device.WATCH.installed(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -1803,13 +1739,18 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.RIGHT_EDGE_HOME, checked).apply();
                         button.post(this::render);
                     });
-            boolean pinScreen = prefs.getBoolean(MainActivity.PIN_SCREEN, false);
-            ui.switchRow(g, getString(R.string.settings_pin_screen),
-                    getString(pinScreen ? R.string.settings_pin_screen_on : R.string.settings_pin_screen_off),
-                    pinScreen, (button, checked) -> {
-                        prefs.edit().putBoolean(MainActivity.PIN_SCREEN, checked).apply();
-                        button.post(this::render);
-                    });
+            ui.switchRow(g, QuickLabel.VIP.in(this), QuickLabel.VIP_DETAIL.in(this),
+                    prefs.getBoolean(MainActivity.GUEST_FULLSCREEN, false),
+                    (button, checked) -> prefs.edit().putBoolean(MainActivity.GUEST_FULLSCREEN, checked).apply());
+            if (Build.VERSION.SDK_INT < 37) {
+                boolean pinScreen = prefs.getBoolean(MainActivity.PIN_SCREEN, false);
+                ui.switchRow(g, getString(R.string.settings_pin_screen),
+                        getString(pinScreen ? R.string.settings_pin_screen_on : R.string.settings_pin_screen_off),
+                        pinScreen, (button, checked) -> {
+                            prefs.edit().putBoolean(MainActivity.PIN_SCREEN, checked).apply();
+                            button.post(this::render);
+                        });
+            }
         }
         if (current == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -2203,11 +2144,11 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
-        Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
-        String[] labels = new String[modes.length];
-        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
-        ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
-            modes[which].save(this);
+        List<Gpu.RefreshMode> modes = Gpu.RefreshMode.supported(this);
+        String[] labels = new String[modes.size()];
+        for (int i = 0; i < labels.length; i++) labels[i] = getString(modes.get(i).label);
+        ui.choose(getString(R.string.settings_refresh), labels, Math.max(0, modes.indexOf(current)), which -> {
+            modes.get(which).save(this);
             render();
         });
     }
@@ -3299,28 +3240,10 @@ public final class SettingsActivity extends Activity {
         label(head, getString(R.string.settings_version, version()), 14, GREY).setGravity(Gravity.CENTER_HORIZONTAL);
         body.addView(head);
 
-        LinearLayout g = group(null);
-        updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
-        if (checking || updateFinished) applyUpdateResult(updateDetail);
-        ui.switchRow(g, getString(R.string.settings_beta), getString(R.string.settings_beta_detail), UpdateCheck.beta(this),
-                (button, checked) -> {
-                    UpdateCheck.setBeta(this, checked);
-                    if (checked) {
-                        button.post(this::checkUpdate);  // what turning it on is for
-                    } else {
-                        clearUpdateResult();
-                        if (updateDetail != null) {
-                            updateDetail.setText(getString(R.string.settings_version, version()));
-                            updateDetail.setTextColor(GREY);
-                        }
-                    }
-                });
-        ui.footer(g, getString(R.string.settings_beta_note));
         paragraph(getString(R.string.about_body));
-        g = group(null);
+        LinearLayout g = group(null);
         row(g, getString(R.string.about_site), "idroid.run", v -> UpdateCheck.open(this, SITE));
         row(g, getString(R.string.about_source), "github.com/" + UpdateCheck.REPO, v -> UpdateCheck.open(this, SOURCE));
-        row(g, getString(R.string.about_releases), null, v -> UpdateCheck.open(this, SOURCE + "/releases"));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
         paragraph(getString(R.string.about_firmware));
         paragraph(getString(R.string.about_trademark));

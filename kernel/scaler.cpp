@@ -47,7 +47,7 @@ constexpr size_t kSrcRect = 0x28;
 // whole surface.
 constexpr size_t kDstRect = 0x60;
 
-enum class Kind { kNone, kRgb32, kYuv8, kYuv10 };
+enum class Kind { kNone, kRgb32, kYuv8, kYuv8Planar, kYuv10 };
 
 struct Format {
   Kind kind = Kind::kNone;
@@ -60,8 +60,12 @@ Format format_of(uint32_t f) {
     case fourcc("BGRA"): return {Kind::kRgb32, true, 2, 1, 0, 3};
     case fourcc("RGBA"): return {Kind::kRgb32, true, 0, 1, 2, 3};
     case 0x20:           return {Kind::kRgb32, true, 1, 2, 3, 0};  // kCVPixelFormatType_32ARGB
+    case fourcc("444v"):
     case fourcc("420v"): return {Kind::kYuv8, false};
+    case fourcc("444f"):
     case fourcc("420f"): return {Kind::kYuv8, true};
+    case fourcc("y420"): return {Kind::kYuv8Planar, false};
+    case fourcc("f420"): return {Kind::kYuv8Planar, true};
     case fourcc("x420"): return {Kind::kYuv10, false};
     case fourcc("xf20"): return {Kind::kYuv10, true};
     default:             return {};
@@ -83,13 +87,15 @@ struct Plane {
   int w, h, bpe;
 };
 
-// A surface's pixels as the scaler reads or writes them: a biplanar YCbCr surface's luma and
-// chroma planes, or an RGB one's single plane.
+// A surface's pixels as the scaler reads or writes them: a biplanar/triplanar YCbCr surface's
+// luma and chroma planes, or an RGB one's single plane.
 struct Image {
   Format f;
-  Plane pl[2];
+  Plane pl[3];
   int w, h;
-  bool yuv() const { return f.kind == Kind::kYuv8 || f.kind == Kind::kYuv10; }
+  uint8_t matrix;  // the one the surface names (iosurface::Props)
+  bool triplanar() const { return f.kind == Kind::kYuv8Planar; }
+  bool yuv() const { return f.kind == Kind::kYuv8 || f.kind == Kind::kYuv8Planar || f.kind == Kind::kYuv10; }
   bool ten() const { return f.kind == Kind::kYuv10; }
 };
 
@@ -109,12 +115,25 @@ bool knows(const iosurface::Props& p) {
   if (f.kind == Kind::kRgb32)
     return p.plane_count == 0 && p.bytes_per_element == 4 && p.element_width == 1 && p.element_height == 1 &&
            rows_fit(p.offset, p.bytes_per_row, p.height, p.width * 4, p.alloc_size);
-  // Two planes, linear: luma of one component, chroma of two at half the width and height.
+  if (f.kind == Kind::kYuv8Planar) {
+    // Three planes, linear 8-bit 4:2:0: Y, Cb, Cr at one byte per element.
+    if (p.plane_count != 3) return false;
+    for (int i = 0; i < 3; ++i) {
+      const iosurface::Plane& pl = p.planes[i];
+      const uint64_t w = i ? (p.width + 1) / 2 : p.width, h = i ? (p.height + 1) / 2 : p.height;
+      if (pl.element_width != 1 || pl.element_height != 1 || pl.bytes_per_element != 1 ||
+          pl.width < w || pl.height < h || !rows_fit(pl.offset, pl.bytes_per_row, h, w, p.alloc_size))
+        return false;
+    }
+    return true;
+  }
+  // Two planes, linear: luma of one component, chroma of two at full or half resolution.
   const uint64_t unit = f.kind == Kind::kYuv10 ? 2 : 1;
   if (p.plane_count != 2) return false;
   for (int i = 0; i < 2; ++i) {
     const iosurface::Plane& pl = p.planes[i];
-    const uint64_t w = i ? (p.width + 1) / 2 : p.width, h = i ? (p.height + 1) / 2 : p.height;
+    const bool half = i && !iosurface::chroma444(p.pixel_format);
+    const uint64_t w = half ? (p.width + 1) / 2 : p.width, h = half ? (p.height + 1) / 2 : p.height;
     if (pl.element_width != 1 || pl.element_height != 1 || pl.bytes_per_element != unit * (i ? 2 : 1) ||
         pl.width < w || pl.height < h || !rows_fit(pl.offset, pl.bytes_per_row, h, w * pl.bytes_per_element, p.alloc_size))
       return false;
@@ -124,17 +143,24 @@ bool knows(const iosurface::Props& p) {
 
 namespace {
 
-// (The surface is one knows().) Each plane is taken at the size 4:2:0 gives it, the size
+// (The surface is one knows().) Each plane is taken at the size its format gives it, the size
 // knows() checked against its rows and allocation: a plane that declares more is read no
 // further.
 Image image_of(const iosurface::Props& p, const uint8_t* base) {
   Image m{};
   m.f = format_of(p.pixel_format);
-  m.w = int(p.width), m.h = int(p.height);
+  m.w = int(p.width), m.h = int(p.height), m.matrix = p.matrix;
   uint8_t* b = const_cast<uint8_t*>(base);
-  if (m.yuv()) {
+  if (m.triplanar()) {
+    for (int i = 0; i < 3; ++i)
+      m.pl[i] = {b + p.planes[i].offset, p.planes[i].bytes_per_row,
+                 i ? (m.w + 1) / 2 : m.w, i ? (m.h + 1) / 2 : m.h,
+                 p.planes[i].bytes_per_element};
+  } else if (m.yuv()) {
+    const bool half = !iosurface::chroma444(p.pixel_format);
     for (int i = 0; i < 2; ++i)
-      m.pl[i] = {b + p.planes[i].offset, p.planes[i].bytes_per_row, i ? (m.w + 1) / 2 : m.w, i ? (m.h + 1) / 2 : m.h,
+      m.pl[i] = {b + p.planes[i].offset, p.planes[i].bytes_per_row,
+                 i && half ? (m.w + 1) / 2 : m.w, i && half ? (m.h + 1) / 2 : m.h,
                  p.planes[i].bytes_per_element};
   } else {
     m.pl[0] = {b + p.offset, p.bytes_per_row, m.w, m.h, 4};  // IOSurfaceOffset: its pixel (0, 0)
@@ -182,12 +208,22 @@ struct Csc {
   int64_t off[3];
 };
 
-// Luma coefficients: BT.709 for high definition, BT.601 below it, as CoreVideo picks for a
-// buffer that carries no matrix.
+// Luma coefficients: those of the matrix the surface names, by its CICP code. As the device's
+// driver has them, 1 and 7 (SMPTE 240M) are BT.709, 9 is BT.2020, and any other is BT.601. For a
+// surface that names none, BT.709 for high definition and BT.601 below it, as CoreVideo picks for
+// a buffer that carries no matrix.
 struct Matrix {
   double kr, kb;
 };
-Matrix matrix_for(const Image& m) { return m.h >= 720 || m.w >= 1280 ? Matrix{.2126, .0722} : Matrix{.299, .114}; }
+Matrix matrix_for(const Image& m) {
+  constexpr Matrix k601{.299, .114}, k709{.2126, .0722}, k2020{.2627, .0593};
+  switch (m.matrix) {
+    case 0: return m.h >= 720 || m.w >= 1280 ? k709 : k601;
+    case 1: case 7: return k709;
+    case 9: return k2020;
+    default: return k601;
+  }
+}
 
 // A Y'CbCr image's levels, as fractions of its largest code (255 or 1023): black and the
 // span of Y', the centre and the span of Cb and Cr. Video range puts black at 16 and white at
@@ -390,6 +426,30 @@ struct PlaneCopy {
       }
     }
   }
+
+  void yuv_planar_to_rgb(int first, int last) const {
+    const Plane luma = s->pl[0], cb = s->pl[1], cr = s->pl[2], out = d->pl[0];
+    const Walk y = walk[0], uv = walk[1];
+    const Format dst = d->f;
+    const Csc matrix = *k;
+    static constexpr int at[1] = {0};
+    for (int row = first; row < last; ++row) {
+      uint8_t* q = out.p + uint64_t(y0 + row) * out.stride + 4 * x0;
+      int64_t lx = y.x0 + y.dyx * row, cx = uv.x0 + uv.dyx * row;
+      const int32_t ly = int32_t(y.y0 + y.dyy * row), cy = int32_t(uv.y0 + uv.dyy * row);
+      for (int x = x0; x < x1; ++x, q += 4) {
+        uint32_t in[3];
+        sample(luma, int32_t(lx), ly, at, 1, false, in);
+        sample(cb, int32_t(cx), cy, at, 1, false, in + 1);
+        sample(cr, int32_t(cx), cy, at, 1, false, in + 2);
+        lx += y.dxx, cx += uv.dxx;
+        q[dst.r] = code8(apply(matrix, 0, in));
+        q[dst.g] = code8(apply(matrix, 1, in));
+        q[dst.b] = code8(apply(matrix, 2, in));
+        q[dst.a] = 255;
+      }
+    }
+  }
 };
 
 // Between two 420v surfaces or two 420f surfaces the colour matrix is the identity.
@@ -521,7 +581,8 @@ void copy_rows(void* ctx, int first, int last) {
   const Image& d = *c.d;
   const Csc& k = *c.k;
   if (s.yuv() && !d.yuv() && !c.walk[0].dxy && !c.walk[1].dxy) {
-    if (s.ten()) c.yuv_to_rgb<true>(first, last);
+    if (s.triplanar()) c.yuv_planar_to_rgb(first, last);
+    else if (s.ten()) c.yuv_to_rgb<true>(first, last);
     else c.yuv_to_rgb<false>(first, last);
     return;
   }
@@ -536,7 +597,13 @@ void copy_rows(void* ctx, int first, int last) {
       px[i] = c.walk[i].x0 + c.walk[i].dyx * row, py[i] = c.walk[i].y0 + c.walk[i].dyy * row;
     for (int x = c.x0; x < c.x1; ++x) {
       uint32_t in[4] = {0, 32768, 32768, 65535};
-      if (s.yuv()) {
+      if (s.triplanar()) {
+        if (c.read[0]) sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), kYuvAt, 1, false, in);
+        if (c.read[1]) {
+          sample(s.pl[1], int32_t(px[1]), int32_t(py[1]), kYuvAt, 1, false, in + 1);
+          sample(s.pl[2], int32_t(px[1]), int32_t(py[1]), kYuvAt, 1, false, in + 2);
+        }
+      } else if (s.yuv()) {
         if (c.read[0]) sample(s.pl[0], int32_t(px[0]), int32_t(py[0]), kYuvAt, 1, s.ten(), in);
         if (c.read[1]) sample(s.pl[1], int32_t(px[1]), int32_t(py[1]), kYuvAt, 2, s.ten(), in + 1);
       } else {
@@ -565,6 +632,8 @@ void copy_rows(void* ctx, int first, int last) {
         } else {
           q[0] = code8(v);
         }
+      } else if (d.triplanar()) {
+        q[0] = code8(apply(k, c.plane, in));
       } else {
         const uint32_t cb = apply(k, 1, in), cr = apply(k, 2, in);
         if (d.ten()) {
@@ -603,7 +672,7 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
   src_at(0, 1, &bx, &by);
   ax -= ox, ay -= oy, bx -= ox, by -= oy;
 
-  for (int dpl = 0; dpl < (d.yuv() ? 2 : 1); ++dpl) {
+  for (int dpl = 0; dpl < (d.triplanar() ? 3 : d.yuv() ? 2 : 1); ++dpl) {
     const Plane& out = d.pl[dpl];
     // The destination's luma pixels one texel of this plane stands for, each way.
     const double ex = double(d.w) / out.w, ey = double(d.h) / out.h;
@@ -613,7 +682,8 @@ void copy(const iosurface::Props& sp, const uint8_t* sbase, Rect from, const ios
     const int y1 = std::min(out.h, int(std::ceil((to.y + to.h) / ey)));
     if (c.x1 <= c.x0 || y1 <= c.y0) continue;
     // The source planes this plane's outputs read.
-    const int lo = d.yuv() ? (dpl ? 1 : 0) : 0, hi = d.yuv() ? (dpl ? 2 : 0) : 2;
+    const int lo = d.triplanar() ? dpl : (d.yuv() ? (dpl ? 1 : 0) : 0);
+    const int hi = d.triplanar() ? dpl : (d.yuv() ? (dpl ? 2 : 0) : 2);
     bool need[3] = {false, false, false};
     for (int i = lo; i <= hi; ++i)
       for (int j = 0; j < 3; ++j) need[j] = need[j] || k.m[i][j] != 0;

@@ -25,6 +25,7 @@ void check(bool ok, const char* what) {
 }
 
 void test_refresh_rate_conversion() {
+  check(display_refresh_period_ns(144.0f) == 6944444, "144 Hz converts to 6944444 ns");
   check(display_refresh_period_ns(120.0f) == 8333333, "120 Hz converts to 8333333 ns");
   check(display_refresh_period_ns(90.0f) == 11111111, "90 Hz converts to 11111111 ns");
   check(display_refresh_period_ns(60.0f) == 16666666, "60 Hz converts to 16666666 ns");
@@ -249,11 +250,15 @@ int64_t ms_since(std::chrono::steady_clock::time_point start) {
 }
 
 void test_display_pace() {
+  constexpr int64_t k144Hz = 6944444;
   constexpr int64_t k120Hz = 8333333;
   constexpr int64_t k90Hz = 11111111;
   constexpr int64_t k60Hz = 16666666;
   constexpr int64_t kLongCapNs = 400000000;  // 400 ms synthetic cap for deterministic wakeup checks
 
+  check(!DisplayPace::is_throttled(k144Hz, k144Hz), "native 144 Hz needs no release delay");
+  check(DisplayPace::is_throttled(k144Hz, k120Hz), "follow a physical drop from 144 Hz to 120 Hz");
+  check(DisplayPace::is_throttled(k144Hz, k60Hz), "follow a physical drop from 144 Hz to 60 Hz");
   check(!DisplayPace::is_throttled(k120Hz, 0), "unset live period is not throttled");
   check(!DisplayPace::is_throttled(k120Hz, k120Hz), "matching 120 Hz is not throttled");
   check(!DisplayPace::is_throttled(k120Hz, k120Hz + k120Hz / 16), "minor jitter stays unthrottled");

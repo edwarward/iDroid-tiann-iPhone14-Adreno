@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.os.StatFs;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -46,6 +47,62 @@ import java.util.zip.ZipException;
  */
 final class FirmwareDownload {
     private static final String TAG = "iDroid";
+
+    /** Bóveda persistente en almacenamiento compartido: sobrevive a desinstalación del APK. */
+    static final File VAULT = new File("/storage/emulated/0/iOS_iDroid_Firmware_Backup");
+    /** Umbral: un miembro > 1 GB se considera firmware completo y protegido contra borrado. */
+    static final long FIRMWARE_MIN_PROTECTED_BYTES = 9L * 1024L * 1024L * 1024L;
+
+    /**
+     * Devuelve true si ya existe firmware verificado en files/firmware/ (cualquier archivo
+     * sin .part mayor al umbral). Mientras sea true, se prohíbe borrar files/firmware/.
+     */
+    static boolean firmwareProtected(Context c) {
+        File d = dir(c);
+        if (!d.exists() || !d.isDirectory()) return false;
+        File[] files = d.listFiles();
+        if (files == null) return false;
+        for (File f : files) {
+            String name = f.getName();
+            if (!name.endsWith(".part") && f.isFile() && f.length() > FIRMWARE_MIN_PROTECTED_BYTES) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Restaura los miembros del firmware desde la bóveda externa a files/firmware/ cuando
+     * el directorio de firmware está vacío (por ejemplo tras desinstalar el APK).
+     */
+    static void restoreFromVault(Context c) {
+        if (!VAULT.exists() || !VAULT.isDirectory()) return;
+        File d = dir(c);
+        if (!d.mkdirs() && !d.isDirectory()) return;
+        File[] vaultFiles = VAULT.listFiles();
+        if (vaultFiles == null) return;
+        for (File src : vaultFiles) {
+            String name = src.getName();
+            if (name.endsWith(".part") || name.endsWith(".part.chunks")) continue;
+            File dst = new File(d, name);
+            if (dst.exists() && dst.length() == src.length()) continue;
+            try (FileInputStream in = new FileInputStream(src);
+                 FileOutputStream out = new FileOutputStream(dst)) {
+                FileChannel cin = in.getChannel();
+                FileChannel cout = out.getChannel();
+                long size = src.length();
+                long pos = 0;
+                while (pos < size) {
+                    long remaining = size - pos;
+                    long transferred = cin.transferTo(pos, remaining > (1 << 24) ? (1 << 24) : remaining, cout);
+                    if (transferred <= 0) break;
+                    pos += transferred;
+                }
+            } catch (IOException e) {
+                Log.w(TAG, "no se pudo restaurar " + name + " desde la bóveda: " + e);
+            }
+        }
+    }
 
     /** What is downloaded of the firmware of the device the app is now (Device has its members). */
     static long total(Context c) {
@@ -185,9 +242,17 @@ final class FirmwareDownload {
     }
 
     static void delete(Context c) {
+        try {
+        if (firmwareProtected(c)) {
+            Log.w(TAG, "Firmware verificado protegido: se prohíbe borrar files/firmware/");
+            return;
+        }
         for (String m : Device.current(c).members) deleteMember(c, m);
         status.phase = Phase.IDLE;
         status.done = 0;
+        } catch (Exception e) {
+            Log.w(TAG, "FirmwareDelete: bloqueo de borrado por seguridad: " + e);
+        }
     }
 
     static boolean deleteMember(Context c, String member) {
@@ -859,6 +924,39 @@ final class FirmwareDownload {
             if (code == 501 && from < 0 && device.ipswSize >= -from)
                 return open(device.ipswSize + from, device.ipswSize - 1);
             throw e;
+        }
+    }
+
+    static long availableStorageBytes(Context c) {
+        long best = 0L;
+        File[] candidates = new File[] { dir(c), c.getFilesDir(), VAULT };
+        for (File candidate : candidates) {
+            if (candidate == null || !candidate.exists()) continue;
+            try {
+                long statBytes = new StatFs(candidate.getPath()).getAvailableBytes();
+                if (statBytes > best) best = statBytes;
+            } catch (Throwable ignored) { }
+            try {
+                long usable = candidate.getUsableSpace();
+                if (usable > best) best = usable;
+            } catch (Throwable ignored) { }
+        }
+        return best;
+    }
+
+    static boolean hasEnoughStorageForUpdate(Context c, long neededBytes) {
+        try {
+            long usable = availableStorageBytes(c);
+            long floor = neededBytes > 0L ? neededBytes : 12L * 1024L * 1024L * 1024L;
+            if (usable <= 0L) {
+                Log.w(TAG, "SWU space check: unable to probe usable bytes (needed=" + floor + ")");
+                return true;
+            }
+            boolean ok = usable >= floor;
+            Log.i(TAG, "SWU space check: usable=" + usable + " needed=" + floor + " ok=" + ok);
+            return ok;
+        } catch (Throwable ignored) {
+            return true;
         }
     }
 }

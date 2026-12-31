@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chacker <CRACK@MacBook-Air.local>
+Date: Sun, 27 Dec 2026 19:51:53 -0500
+Subject: [PATCH] Evaluate signed YCbCr products exactly before luma rounding
+
+Use exact signed chroma products in float within the proven 24-bit range, then add luma and round in fixed point. Advance SEMANTICS_VERSION to 2534 so neither previous shader variant can be reused.
+
+Signed-off-by: Chacker <CRACK@MacBook-Air.local>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ .../metal2vulkan/src/lower/texture/planes.rs  | 106 +++++++-----------
+ 2 files changed, 42 insertions(+), 66 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 84f6858fe94bf06735dcb5765f3c45f294870971..a535ed8d4b7356d8f2db57e6e5cd3638ec533305 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2532;
++pub const SEMANTICS_VERSION: u32 = 2534;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index debf12d7280372fe9e90387fc517ce76abe079bf..21289f6d8b5471bc2ae15ec393211e1b4dbd597b 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -621,31 +621,11 @@ pub(crate) fn chroma_image(
+     fb.load(p, MemAccess::default())
+ }
+ 
+-/// The coefficients of `range` and `matrix` (`coefficients`), green's negated where not `float`:
+-/// green's two coefficients are negative for every range and matrix, so the integer form selects
+-/// their magnitudes and [`converted_codes`] subtracts the green term from the luma term, on every
+-/// device. The floating-point filter keeps the signed coefficients and its order of operations.
+-fn selected_coefficients(range: YCbCrRange, matrix: YCbCrMatrix, float: bool) -> [(i32, i32); 3] {
+-    let mut c = coefficients(range, matrix);
+-    if !float {
+-        let (kb, kr) = c[1];
+-        c[1] = (-kb, -kr);
+-    }
+-    c
+-}
+-
+-/// The `(kb, kr)` of red, green and blue as two three-lane vectors, of the range `full` selects
+-/// and the matrix `matrix` (`TextureWord::YCBCR_MATRIX`'s value: 0 BT.601, 1 BT.709, 2 BT.2020).
+-/// Only integer green uses magnitudes (see [`selected_coefficients`]).
+-fn weights(fb: &mut FunctionBuilder<'_>, held: &Held, float: bool) -> BResult<[SValue; 2]> {
+-    let elem = match float {
+-        true => f32_ty(fb)?,
+-        false => i32_ty(fb)?,
+-    };
+-    let bits = |v: i32| match float {
+-        true => u64::from((v as f32).to_bits()),
+-        false => u64::from(v as u32),
+-    };
++/// Signed coefficients of the selected range and matrix, in RGB lane order.
++/// Both the integral code path and the floating filter use these weights.
++fn weights(fb: &mut FunctionBuilder<'_>, held: &Held) -> BResult<[SValue; 2]> {
++    let elem = f32_ty(fb)?;
++    let bits = |v: i32| u64::from((v as f32).to_bits());
+     let one = ku(fb, 1)?;
+     let two = ku(fb, 2)?;
+     let is709 = fb.binary(BinOp::IEqual, held.matrix, one)?;
+@@ -657,7 +637,7 @@ fn weights(fb: &mut FunctionBuilder<'_>, held: &Held, float: bool) -> BResult<[S
+     let mut weight = |blue: bool| -> BResult<SValue> {
+         let mut of_range = |range| -> BResult<SValue> {
+             let mut of = |matrix| -> BResult<SValue> {
+-                let c = selected_coefficients(range, matrix, float);
++                let c = coefficients(range, matrix);
+                 let v = c.map(|(kb, kr)| bits(if blue { kb } else { kr }));
+                 lanes(fb, elem, &v)
+             };
+@@ -731,8 +711,7 @@ fn as_ten(fb: &mut FunctionBuilder<'_>, eight: Flag, c: SValue) -> BResult<SValu
+ /// (`u32`s, bytes where `eight`, else 10-bit): the codes counted as 10-bit, `(c << u)` with
+ /// `u = 10 - b`; the luma term of the range, `9576 ((Y << u) - 64)` or
+ /// `256 floor((32768 Y + floor(m / 2)) / m)` with `m = 2^b - 1`; the sums
+-/// `T = L + kb Cb' + kr Cr'` in integers, green's as `L - (|kb| Cb' + |kr| Cr')`
+-/// ([`selected_coefficients`]), `Cb' = (Cb << u) - 512`; each channel
++/// `T = L + kb Cb' + kr Cr'`, with `Cb' = (Cb << u) - 512`, likewise Cr. Each channel
+ /// `clamp((T + 2048) >> 12, 0, 2048) / 2048`, alpha 1 (`bind::ycbcr_convert`).
+ fn converted_codes(
+     fb: &mut FunctionBuilder<'_>,
+@@ -748,10 +727,12 @@ fn converted_codes(
+     let ki = |fb: &mut FunctionBuilder<'_>, v: i32| lanes(fb, i, &[u64::from(v as u32)]);
+     let y10 = as_ten(fb, eight, y)?;
+     let yi = fb.convert(ConvOp::Bitcast, y10, i)?;
+-    let k64 = ki(fb, 64)?;
+-    let video = fb.binary(BinOp::ISub, yi, k64)?;
++    // Multiply unsigned code magnitudes before removing the offsets. This leaves
++    // no negative operands in an integer product, including superblack luma.
+     let k9576 = ki(fb, 9576)?;
+-    let video = fb.binary(BinOp::IMul, video, k9576)?;
++    let video = fb.binary(BinOp::IMul, yi, k9576)?;
++    let black = ki(fb, 64 * 9576)?;
++    let video = fb.binary(BinOp::ISub, video, black)?;
+     let k32768 = ku(fb, 32768)?;
+     let half = pick(fb, eight, 127, 511)?;
+     let top = pick(fb, eight, 255, 1023)?;
+@@ -762,27 +743,26 @@ fn converted_codes(
+     let k256 = ki(fb, 256)?;
+     let full = fb.binary(BinOp::IMul, full, k256)?;
+     let l = fb.select(held.full, full, video)?;
+-    let k512 = ki(fb, 512)?;
+-    let cb = as_ten(fb, eight, cb)?;
+-    let cbi = fb.convert(ConvOp::Bitcast, cb, i)?;
+-    let cbi = fb.binary(BinOp::ISub, cbi, k512)?;
+-    let cr = as_ten(fb, eight, cr)?;
+-    let cri = fb.convert(ConvOp::Bitcast, cr, i)?;
+-    let cri = fb.binary(BinOp::ISub, cri, k512)?;
+-    let [kb, kr] = weights(fb, held, false)?;
++    let [kb, kr] = weights(fb, held)?;
++    let neutral = lanes(fb, f, &[u64::from(512f32.to_bits())])?;
++    let mut centered = |code| -> BResult<SValue> {
++        let code = as_ten(fb, eight, code)?;
++        let code = fb.convert(ConvOp::ConvertUToF, code, f)?;
++        let delta = fb.binary(BinOp::FSub, code, neutral)?;
++        fb.composite_construct(fv3, &[delta; 3])
++    };
++    let cb = centered(cb)?;
++    let cr = centered(cr)?;
++    // The off-diagonal red and blue weights can be negative too. Keep signed
++    // products out of IMul. All products and the chroma sum are exact in f32
++    // (17615 * 512 < 2^24). Adding luma can cross that boundary, so convert
++    // first and keep the original integer rounding and clamp below.
++    let b = fb.binary(BinOp::FMul, kb, cb)?;
++    let r = fb.binary(BinOp::FMul, kr, cr)?;
++    let chroma = fb.binary(BinOp::FAdd, b, r)?;
++    let chroma = fb.convert(ConvOp::ConvertFToS, chroma, iv3)?;
+     let l = fb.composite_construct(iv3, &[l; 3])?;
+-    let cbi = fb.composite_construct(iv3, &[cbi; 3])?;
+-    let cri = fb.composite_construct(iv3, &[cri; 3])?;
+-    let b = fb.binary(BinOp::IMul, kb, cbi)?;
+-    let r = fb.binary(BinOp::IMul, kr, cri)?;
+-    // Green subtracts the sum of its magnitudes' products where red and blue add theirs: the
+-    // same sum, exact in `i32`. |Cb'| and |Cr'| are at most 512 and a lane's two coefficient
+-    // magnitudes sum to at most 17615 (green's to at most 9904), so a chroma sum is within
+-    // 17615 * 512 and the luma term within 9576 * 959, far inside `i32`.
+-    let chroma = fb.binary(BinOp::IAdd, b, r)?;
+-    let added = fb.binary(BinOp::IAdd, l, chroma)?;
+-    let subtracted = fb.binary(BinOp::ISub, l, chroma)?;
+-    let t = fb.vector_shuffle(added, subtracted, &[0, 4, 2])?;
++    let t = fb.binary(BinOp::IAdd, l, chroma)?;
+     let half = lanes(fb, i, &[2048; 3])?;
+     let t = fb.binary(BinOp::IAdd, t, half)?;
+     let twelve = lanes(fb, i, &[12; 3])?;
+@@ -917,7 +897,7 @@ fn converted_sum(
+     let k512 = kf(fb, 512.0)?;
+     let cb = fb.binary(BinOp::FSub, cb, k512)?;
+     let cr = fb.binary(BinOp::FSub, cr, k512)?;
+-    let [kb, kr] = weights(fb, held, true)?;
++    let [kb, kr] = weights(fb, held)?;
+     let l = fb.composite_construct(fv3, &[l; 3])?;
+     let cb = fb.composite_construct(fv3, &[cb; 3])?;
+     let cr = fb.composite_construct(fv3, &[cr; 3])?;
+@@ -1696,21 +1676,17 @@ mod tests {
+     use crate::metal::PixelFormat;
+ 
+     #[test]
+-    fn only_integer_green_subtracts_the_magnitudes_of_its_weights() {
+-        use super::{coefficients, selected_coefficients, YCbCrMatrix, YCbCrRange};
++    fn signed_chroma_products_are_exact_before_luma_and_rounding() {
++        use super::{coefficients, YCbCrMatrix, YCbCrRange};
+         for range in [YCbCrRange::Full, YCbCrRange::Video] {
+             for matrix in [YCbCrMatrix::Bt601, YCbCrMatrix::Bt709, YCbCrMatrix::Bt2020] {
+-                let signed = coefficients(range, matrix);
+-                assert_eq!(selected_coefficients(range, matrix, true), signed);
+-                let integer = selected_coefficients(range, matrix, false);
+-                assert_eq!(integer[0], signed[0]);
+-                assert_eq!(integer[2], signed[2]);
+-                let (b, r) = integer[1];
+-                let (kb, kr) = signed[1];
+-                assert!(b > 0 && r > 0 && b + r <= 9904);
+-                for cb in [-512, 0, 511] {
+-                    for cr in [-512, 0, 511] {
+-                        assert_eq!(-(b * cb + r * cr), kb * cb + kr * cr);
++                for (kb, kr) in coefficients(range, matrix) {
++                    assert!(kb.abs() + kr.abs() <= 17615);
++                    for cb in -512..=511 {
++                        for cr in [-512, -448, -1, 0, 1, 448, 508, 511] {
++                            let dot = (kb as f32) * (cb as f32) + (kr as f32) * (cr as f32);
++                            assert_eq!(dot as i32, kb * cb + kr * cr);
++                        }
+                     }
+                 }
+             }

@@ -91,22 +91,25 @@ final class Locales {
      * written only over a "yes" of this), so most boots start no process for it. Like the rest
      * it can be turned off in iOS's Settings, and stays off.
      */
-    static void reduceTransparency(Context c, File root, boolean cpu) {
+    static void reduceTransparency(Context c, File root, boolean cpu, boolean softwareHome) {
         File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
         if (!fwprep.exists()) return;
-        String last = "";
+        String last = "", lastSolarium = "";
         try {
             byte[] raw = java.nio.file.Files.readAllBytes(new File(root, "private/var/idroid/locale.json").toPath());
-            last = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8))
-                    .optString("reducetransparency", "");
+            org.json.JSONObject stamp = new org.json.JSONObject(new String(raw, java.nio.charset.StandardCharsets.UTF_8));
+            last = stamp.optString("reducetransparency", "");
+            lastSolarium = stamp.optString("disablesolarium", "");
         } catch (IOException | org.json.JSONException e) {
             // No stamp yet, or one fwprep will write again.
         }
         String want = cpu ? "yes" : "no";
-        if (want.equals(last) || !cpu && !"yes".equals(last)) return;
+        boolean changeGlass = softwareHome != "yes".equals(lastSolarium);
+        if (!changeGlass && (want.equals(last) || !cpu && !"yes".equals(last))) return;
         List<String> cmd = new ArrayList<>();
         java.util.Collections.addAll(cmd, fwprep.getPath(), "locale", "-root", root.getPath(),
                 "-reducetransparency", want);
+        if (changeGlass) java.util.Collections.addAll(cmd, "-disablesolarium", softwareHome ? "yes" : "no");
         run(cmd, ProcessBuilder.Redirect.appendTo(new File(root.getParentFile(), "fwprep-locale.log")));
     }
 

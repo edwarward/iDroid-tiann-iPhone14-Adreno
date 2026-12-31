@@ -99,6 +99,17 @@ public final class IpaPayloadTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // Replace a two-byte string object with a one-byte integer and its marker.
+        byte[] preference = binary("com.example", "2");
+        int exe = preference[preference.length - 32 - 9 + 6] & 255;
+        String key = "CFBundleExecutable";
+        check(IpaPayload.binaryPreference(preference, key) == -1);
+        preference[exe] = 0x10;
+        preference[exe + 1] = 2;
+        check(IpaPayload.binaryPreference(preference, key) == 2);
+        check(IpaPayload.binaryPreference(preference, "absent") == -1);
+        check(IpaPayload.binaryPreference(new byte[0], key) == -1);
+
         File home = Files.createTempDirectory("ipa-payload-test").toFile();
         try {
             // Both property list formats name the same app: nothing to report.

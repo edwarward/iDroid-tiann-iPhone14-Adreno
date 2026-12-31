@@ -20,10 +20,12 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
 import android.view.Surface;
@@ -34,6 +36,10 @@ import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 
 import java.lang.ref.WeakReference;
@@ -69,6 +75,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * (onPower). Never raised above it (see saverObserver).
      */
     private volatile int requestedHz;
+    private volatile boolean pressureCap;
+    private volatile int displayHz;
     private volatile boolean saverOn;  // saver as last applied; any thread
     // Battery saver changes, as Settings.Global's low_power: on, this panel's rate
     // requests cap at 60 Hz; off, they go back to the guest's own rate. The guest's
@@ -94,6 +102,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * every watch is about as large as the largest is in the hand, and sharp.
      */
     private final TvRemote remote;
+    private final boolean ios;
     private final boolean homeView;
     private final boolean watch;
     private final boolean mac;
@@ -201,6 +210,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 boot.resume(android.os.SystemClock.elapsedRealtime(), DisplayLink.frames());
                 if (orientationSyncedBoot == boot) orientationSynced = true;
             } else if (fresh) {
+                // Reset before the new reader starts. Its first IDPW may beat clearFailure().
+                requestedHz = 0;
                 orientationSynced = false;
                 orientationSyncedBoot = null;
                 orientationResyncPosted = false;
@@ -362,6 +373,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     PanelView(Context context) {
         super(context);
         Device device = Device.current(context);
+        ios = device.ios();
         watch = device == Device.WATCH;
         homeView = device == Device.HOMEVIEW;
         mac = device == Device.MAC;
@@ -421,7 +433,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     protected void onDetachedFromWindow() {
-        if (mac) cancelContacts(SystemClock.uptimeMillis() * 1000000L);
+        if (mac || phoneDisplayPrefs != null) cancelContacts(System.nanoTime());
         if (phoneDisplayPrefs != null) {
             phoneDisplayPrefs.unregisterOnSharedPreferenceChangeListener(phoneDisplayChanged);
         }
@@ -450,7 +462,6 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     void clearFailure(boolean reset) {
         if (!reset && !failed) return;
         layerFramesAtBoot = DisplayLink.frames();
-        requestedHz = 0;  // the last boot's rate goes with it: the new guest reports its own
         failed = false;
         status = "";
         statusDetail = "";
@@ -591,9 +602,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
     }
 
+    private volatile boolean controlsVisible;
+
     private void updateControls() {
+        controlsVisible = !failed && showsIos();
         if (zoomButton != null) {
-            int visibility = !failed && showsIos() ? VISIBLE : INVISIBLE;
+            int visibility = controlsVisible ? VISIBLE : INVISIBLE;
             if (zoomButton.getVisibility() != visibility) {
                 zoomButton.setVisibility(visibility);
                 // The SurfaceView left a hole across the whole window at startup.
@@ -607,6 +621,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Both the zoom button and the gesture exclusion area follow panel visibility on the main thread. */
     private void refreshControls() {
         if (zoomButton == null && Build.VERSION.SDK_INT < 29) return;
+        // Geometry, insets and preference changes have their own callbacks. Avoid
+        // a main-thread post and a preference lookup for every new picture.
+        if (controlsVisible == (!failed && showsIos())) return;
         if (Looper.myLooper() == Looper.getMainLooper()) {
             updateControls();
         } else if (controlsRefreshQueued.compareAndSet(false, true)) {
@@ -625,7 +642,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @android.annotation.TargetApi(29)
     @SuppressWarnings("deprecation")
     private void updateGestureExclusion(int width, int height) {
-        if (!showsIos()) {
+        if (failed || !showsIos()) {
             if (exclusionActive || exclusionWidth != 0) {
                 exclusionActive = false;
                 exclusionWidth = exclusionHeight = 0;
@@ -744,6 +761,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 hasExternal = externalHolder != null;
             }
             if (!hasExternal) {
+                updateReaderRate(0);
                 color.target(null);
                 DisplayLink.surface(this, null);
             }
@@ -1637,13 +1655,46 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // ---- the link (its reader thread) ----
 
+    private volatile QuickButton backdrop;
+
+    void watchBackdrop(QuickButton dock, boolean visible) {
+        if (visible) backdrop = dock;
+        else if (backdrop == dock) backdrop = null;
+    }
+
+    // Sample only the existing software scanout, never the overlay itself or a GPU readback.
+    // Use the same inverse rotation as send(). No image or pixel values leave the view.
+    int backdropLuma(int x, int y, int radius) {
+        synchronized (lock) {
+            if (frame == null || screen.isEmpty()) return -1;
+            float u = (x - screen.left) / screen.width(), v = (y - screen.top) / screen.height();
+            if (u < 0 || u >= 1 || v < 0 || v >= 1) return 0;
+            float a = u, b = v;
+            switch (quarterTurns & 3) {
+                case 1: a = 1 - v; b = u; break;
+                case 2: a = 1 - u; b = 1 - v; break;
+                case 3: a = v; b = 1 - u; break;
+            }
+            int w = frame.getWidth(), h = frame.getHeight();
+            int px = Math.min(w - 1, (int)(w * a)), py = Math.min(h - 1, (int)(h * b));
+            int r = Math.round(radius * ((quarterTurns & 1) == 0 ? w : h) / screen.width());
+            int dx = Math.min(r, Math.min(px, w - 1 - px)), dy = Math.min(r, Math.min(py, h - 1 - py));
+            return (luma(frame.getPixel(px, py)) + luma(frame.getPixel(px - dx, py - dy))
+                    + luma(frame.getPixel(px + dx, py - dy)) + luma(frame.getPixel(px - dx, py + dy))
+                    + luma(frame.getPixel(px + dx, py + dy))) / 5;
+        }
+    }
+
+    private static int luma(int rgb) {
+        return (54 * Color.red(rgb) + 183 * Color.green(rgb) + 19 * Color.blue(rgb)) >> 8;
+    }
+
     private boolean skipLinkFrame() {
         if (!DisplayLink.onScreen(this)) return false;
         boolean hadFrame;
         synchronized (lock) {
             hadFrame = frame != null;
-            frame = null;
-            ++linkFrames;
+            frame = null;  // discarded duplicate of a GPU delivery
         }
         if (hadFrame) draw();
         return true;
@@ -1659,6 +1710,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             synchronized (lock) {
                 if (frame == null || frame.getWidth() != width || frame.getHeight() != height) {
                     frame = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                    // hostlink::scan already flattens the display and writes 0xff alpha.
+                    // Keep the separate cursor and splash translucent.
+                    frame.setHasAlpha(false);
                     resized = true;
                 }
                 frame.copyPixelsFromBuffer(pixels);
@@ -1674,6 +1728,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (lw > 0 && lh > 0) layoutScreen(lw, lh);
         }
         draw();
+        QuickButton dock = backdrop;
+        if (dock != null) dock.frameChanged();
         return true;
     }
 
@@ -1759,13 +1815,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     @Override
     public void onPower(PanelLink source, boolean on, int hz) {
         // A stopped reader may finish a packet after the replacement has sent its state.
+        boolean rateChanged;
         synchronized (lock) {
             if (source != link) return;
+            boolean waking = on && !panelOn;
             panelOn = on;
-            // Keep the maximum reported rate until clearFailure resets it.
-            if (hz > requestedHz) requestedHz = hz;
+            // IDPW carries ikernel's boot rate. Request the same rate on the window and layer.
+            rateChanged = (hz > 0 && hz != requestedHz) || waking;
+            if (hz > 0) requestedHz = hz;
         }
-        if (hz > 0) applyRateNow();
+        if (!on) updateReaderRate(0);
+        else if (rateChanged && requestedHz > 0) applyRateNow();
+        else updateReaderRate(effectiveHz(saverOn));
         placeLayer();
         draw();
         refreshControls();
@@ -1804,9 +1865,36 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         return pm != null && pm.isPowerSaveMode();
     }
 
-    /** The rate to ask for now: `requestedHz`, capped at the saver rate (60 Hz) under saver. */
+    // Only after stopLink retired the reader. Never remove the last visible picture
+    // during a rotation, an app switch in iOS or a transition to picture-in-picture.
+    void trimHiddenFrame() {
+        synchronized (lock) {
+            if (!surfaceReady && externalHolder == null && link != null && link.stopped()) frame = null;
+        }
+    }
+
+    void displayBudget(boolean capped, int modeHz) {
+        boolean changed = pressureCap != capped;
+        pressureCap = capped;
+        if (modeHz > 0 && displayHz != modeHz) {
+            displayHz = modeHz;
+            if (!changed) updateReaderRate(effectiveHz(saverOn));
+        }
+        if (changed && requestedHz > 0) applyRateNow();
+    }
+
+    private void updateReaderRate(int hz) {
+        if (phoneDisplayPrefs == null) return;
+        int mode = displayHz;
+        synchronized (lock) {
+            if (link != null) link.frameRate(surfaceReady && panelOn
+                    ? (mode > 0 ? Math.min(mode, hz) : hz) : 0);
+        }
+    }
+
+    /** Reduce the window and layer request under power, memory or thermal pressure. */
     private int effectiveHz(boolean saver) {
-        if (!saver) return requestedHz;
+        if (!saver && !pressureCap) return requestedHz;
         int hz = Math.round(Gpu.allowedRate(getContext(), true));
         if (hz < 10) hz = 60;
         return requestedHz > 0 ? Math.min(hz, requestedHz) : hz;
@@ -1829,6 +1917,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Asks for `hz`: the layer's rate at once, the window's mode on the main thread. */
     private void applyRate(int hz) {
         if (hz <= 0) return;
+        updateReaderRate(hz);
         DisplayLink.frameRate(this, hz);
         post(() -> {
             Display display = getDisplay();
@@ -2213,33 +2302,81 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
-    // Use a pointer outside Android's ID range so cancelTouches() also releases this swipe.
-    private int switcherPointer = 32;
+    boolean canStartShortcut() {
+        return !failed && showsIos() && link.canInput() && isShown() && getWidth() > 0 && getHeight() > 0
+                && stylusPointerId < 0 && alone(-1);
+    }
 
-    void appSwitcher() {
-        if (!showsIos()) return;
-        for (int pointer : pointerOfFinger) if (pointer != -1) return;
+    void quickBack() {
+        if (canStartShortcut() && backStart(0, getHeight() / 2f)) backEnd(true);
+    }
+
+    void forward() {
+        if (!canStartShortcut()) return;
+        // HID AC Forward, as for KEYCODE_FORWARD in Keyboard. Only the focused iOS
+        // responder can validate its own history. A blind swipe could turn a page
+        // or scroll a carousel even when there is no forward destination.
+        link.keyPair(PanelLink.PAGE_CONSUMER, 0x225, true, 0x225, false);
+    }
+
+    void screenshot() {
+        if (canStartShortcut()) link.screenshot();
+    }
+
+    void appSwitcher() { edgeSwipe(.50f, 1f, .62f, 448, 300); }
+    void controlCenter() { edgeSwipe(.89f, 0f, .58f, 280, 0); }
+
+    // A short press on the iOS side button is reversible, even with the display off.
+    void toggleScreen() {
+        if (failed || !isShown() || !alone(-1) || stylusPointerId >= 0
+                || link == null || !link.canInput() || waking || !panelKnown) return;
+        cancelGuestLock();
+        link.keyPair(PanelLink.PAGE_CONSUMER, PanelLink.USAGE_POWER, true, PanelLink.USAGE_POWER, false);
+    }
+
+    // Above Android's pointer IDs so cancelContacts also releases a shortcut.
+    private int shortcutPointer = 32;
+
+    private void edgeSwipe(float x, float from, float to, int duration, int hold) {
+        if (!canStartShortcut()) return;
+        RectF bounds = new RectF();
+        screen(bounds);
+        if (bounds.isEmpty()) return;
         endFling();
-        final int id = ++switcherPointer;
-        final int f = fingerOf(id, true);
-        if (f < 0) return;
-        fingerX[f] = 0.5f;
-        fingerY[f] = 1f;
-        link.touch(System.nanoTime(), f, PanelLink.DOWN, fingerX[f], fingerY[f], false);
-        for (int i = 1; i <= 28; i++) {
-            float remaining = 1f - i / 28f;
-            final float y = 0.62f + 0.38f * remaining * remaining;
-            postDelayed(() -> {
-                if (pointerOfFinger[f] != id) return;
-                fingerY[f] = y;
-                link.touch(System.nanoTime(), f, PanelLink.MOVE, fingerX[f], y, false);
-            }, i * 16L);
-        }
-        postDelayed(() -> {
-            if (pointerOfFinger[f] != id) return;
-            link.touch(System.nanoTime(), f, PanelLink.UP, fingerX[f], fingerY[f], false);
-            pointerOfFinger[f] = -1;
-        }, 28 * 16L + 300);
+        int id = ++shortcutPointer;
+        int finger = fingerOf(id, true);
+        if (finger < 0) return;
+        int rotation;
+        synchronized (lock) { rotation = quarterTurns; }
+        long start = SystemClock.uptimeMillis();
+        float px = bounds.left + bounds.width() * x;
+        // Use the same transform as real touches, including landscape and letterboxing.
+        send(System.nanoTime(), finger, PanelLink.DOWN, px, bounds.top + bounds.height() * from);
+        postOnAnimation(new Runnable() {
+            private boolean landed;
+            @Override public void run() {
+                if (pointerOfFinger[finger] != id) return;  // cancelled or reconnected
+                boolean rotated;
+                synchronized (lock) { rotated = rotation != quarterTurns || !bounds.equals(screen); }
+                if (rotated || !showsIos() || !isShown() || !alone(finger)) {
+                    link.touch(System.nanoTime(), finger, PanelLink.CANCEL, fingerX[finger], fingerY[finger], false);
+                    pointerOfFinger[finger] = -1;
+                    return;
+                }
+                float remaining = Math.max(0f, 1f - (SystemClock.uptimeMillis() - start) / (float)duration);
+                float y = bounds.top + bounds.height() * (to + (from - to) * remaining * remaining);
+                if (!landed) send(System.nanoTime(), finger, PanelLink.MOVE, px, y);
+                if (remaining > 0f) {
+                    postOnAnimation(this);
+                } else if (!landed && hold > 0) {
+                    landed = true;
+                    postDelayed(this, hold);
+                } else {
+                    send(System.nanoTime(), finger, PanelLink.UP, px, y);
+                    pointerOfFinger[finger] = -1;
+                }
+            }
+        });
     }
 
     void home() {
@@ -2784,6 +2921,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             return true;
         }
         if (zoomButton != null && zoomTouch(e)) return true;
+        if (!watch && !mac && showsIos() && detectTwoFingerDoubleTap(e)) return true;
         trackScroll(e);
         if (menuBar != null && touchMode != MacTouchMode.TRACKPAD) {
             if (action == MotionEvent.ACTION_DOWN) {
@@ -2905,5 +3043,179 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             default:
                 break;
         }
+    }
+
+    // ---- Android soft IME bridge (forwards commits and keys to kbd via panel.sock) ----
+
+    private boolean imeOpen;
+    private long twoFingerDownAt, lastTwoFingerTapAt;
+    private boolean twoFingerMoved;
+    private float twoFingerX0, twoFingerY0, twoFingerX1, twoFingerY1;
+
+    private boolean detectTwoFingerDoubleTap(MotionEvent e) {
+        int action = e.getActionMasked();
+        long now = e.getEventTime();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_CANCEL) {
+            twoFingerDownAt = 0;
+            twoFingerMoved = false;
+            return false;
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            if (e.getPointerCount() == 2) {
+                twoFingerDownAt = now;
+                twoFingerMoved = false;
+                twoFingerX0 = e.getX(0);
+                twoFingerY0 = e.getY(0);
+                twoFingerX1 = e.getX(1);
+                twoFingerY1 = e.getY(1);
+            } else {
+                twoFingerMoved = true;
+            }
+            return false;
+        }
+        if (action == MotionEvent.ACTION_MOVE && twoFingerDownAt != 0 && !twoFingerMoved) {
+            if (e.getPointerCount() != 2) {
+                twoFingerMoved = true;
+                return false;
+            }
+            float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop() * 2f;
+            float d0 = Math.hypot(e.getX(0) - twoFingerX0, e.getY(0) - twoFingerY0) > slop ? 1f : 0f;
+            float d1 = Math.hypot(e.getX(1) - twoFingerX1, e.getY(1) - twoFingerY1) > slop ? 1f : 0f;
+            if (d0 != 0f || d1 != 0f) twoFingerMoved = true;
+            return false;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP && twoFingerDownAt != 0) {
+            long held = now - twoFingerDownAt;
+            boolean clean = !twoFingerMoved && e.getPointerCount() == 2 && held <= 300;
+            twoFingerDownAt = 0;
+            twoFingerMoved = false;
+            if (!clean) return false;
+            if (lastTwoFingerTapAt != 0 && now - lastTwoFingerTapAt <= 400) {
+                lastTwoFingerTapAt = 0;
+                MotionEvent cancel = MotionEvent.obtain(e);
+                cancel.setAction(MotionEvent.ACTION_CANCEL);
+                try { sendContacts(cancel); } finally { cancel.recycle(); }
+                if (imeOpen) hideIme();
+                else showIme();
+                return true;
+            }
+            lastTwoFingerTapAt = now;
+        }
+        return false;
+    }
+
+    boolean isImeOpen() {
+        return imeOpen;
+    }
+
+    void showIme() {
+        if (watch || mac || !showsIos()) return;
+        imeOpen = true;
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        requestFocus();
+        InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
+        if (imm != null) imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT);
+    }
+
+    void hideIme() {
+        if (!imeOpen) return;
+        imeOpen = false;
+        InputMethodManager imm = getContext().getSystemService(InputMethodManager.class);
+        if (imm != null) imm.hideSoftInputFromWindow(getWindowToken(), 0);
+        clearFocus();
+    }
+
+    private void tapImeHid(int usage, boolean shifted) {
+        if (link == null || usage == 0) return;
+        if (shifted) {
+            link.keyPair(PanelLink.PAGE_KEYBOARD, MacKeyMap.HID_LSHIFT, true, usage, true);
+            link.keyPair(PanelLink.PAGE_KEYBOARD, usage, false, MacKeyMap.HID_LSHIFT, false);
+        } else {
+            link.keyPair(PanelLink.PAGE_KEYBOARD, usage, true, usage, false);
+        }
+    }
+
+    private boolean sendImeText(CharSequence text) {
+        if (link == null || text == null || text.length() == 0) return true;
+        for (int i = 0; i < text.length(); i++) {
+            int key = MacKeyMap.charKey(text, i);
+            if (key == 0) continue;
+            tapImeHid(MacKeyMap.charUsage(key), MacKeyMap.charShifted(key));
+        }
+        return true;
+    }
+
+    boolean handleImeKeyEvent(KeyEvent e) {
+        if (!imeOpen || link == null || watch || mac) return false;
+        int action = e.getAction();
+        if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) return false;
+        int usage = MacKeyMap.androidKeyCodeToHid(e.getKeyCode());
+        if (usage != 0) {
+            link.hidKey(PanelLink.PAGE_KEYBOARD, usage, action == KeyEvent.ACTION_DOWN);
+            return true;
+        }
+        if (action == KeyEvent.ACTION_DOWN) {
+            int ch = e.getUnicodeChar();
+            if (ch > 0 && ch <= 0xFFFF) {
+                int key = MacKeyMap.charKey((char) ch);
+                if (key != 0) {
+                    tapImeHid(MacKeyMap.charUsage(key), MacKeyMap.charShifted(key));
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return imeOpen && !watch && !mac;
+    }
+
+    @Override
+    public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        if (Build.VERSION.SDK_INT < 30 && keyCode == KeyEvent.KEYCODE_BACK && imeOpen) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) hideIme();
+            return true;
+        }
+        return super.onKeyPreIme(keyCode, event);
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        if (!imeOpen || watch || mac) return null;
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN
+                | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | EditorInfo.IME_ACTION_NONE
+                | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+        return new BaseInputConnection(this, false) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                return imeOpen && sendImeText(text);
+            }
+
+            @Override
+            public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                if (!imeOpen || beforeLength < 0 || afterLength < 0
+                        || beforeLength > 256 || afterLength > 256) return false;
+                for (int i = 0; i < beforeLength; i++) tapImeHid(MacKeyMap.HID_BACKSPACE, false);
+                for (int i = 0; i < afterLength; i++) tapImeHid(MacKeyMap.HID_DELETE, false);
+                return true;
+            }
+
+            @Override
+            public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+                return deleteSurroundingText(before, after);
+            }
+
+            @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                return imeOpen && (handleImeKeyEvent(event) || super.sendKeyEvent(event));
+            }
+        };
     }
 }

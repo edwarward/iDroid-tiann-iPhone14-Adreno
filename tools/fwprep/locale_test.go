@@ -195,6 +195,29 @@ func TestApplyLocaleUndecodableKept(t *testing.T) {
 	}
 }
 
+func TestSoftwareHomeMaterials(t *testing.T) {
+	root := t.TempDir()
+	const key = "com.apple.SwiftUI.DisableSolarium"
+	path := filepath.Join(root, "private/var/mobile/Library/Preferences/.GlobalPreferences.plist")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(path, map[string]any{"AppleLocale": "es_EC"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		mode string
+		want any
+	}{{"no", nil}, {"yes", true}, {"", true}, {"no", false}} {
+		if err := applyLocale(root, localeSettings{DisableSolarium: step.mode}); err != nil {
+			t.Fatal(err)
+		}
+		if d := readDict(t, path); d[key] != step.want || d["AppleLocale"] != "es_EC" {
+			t.Fatalf("mode %q: %#v", step.mode, d)
+		}
+	}
+}
+
 func TestApplyReduceTransparency(t *testing.T) {
 	root := t.TempDir()
 	ax := filepath.Join(root, "private/var/mobile/Library/Preferences/com.apple.Accessibility.plist")

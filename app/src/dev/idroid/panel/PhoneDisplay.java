@@ -190,7 +190,6 @@ final class PhoneDisplay {
         }
         throw new IllegalArgumentException("Invalid --phone-display");
     }
-
     // MobileGestalt saves the scale from /chosen across boots, even when the panel
     // has changed. Drop just its generated cache before launchd starts any clients.
     static boolean refreshScale(java.io.File root, int previous, int scale) {

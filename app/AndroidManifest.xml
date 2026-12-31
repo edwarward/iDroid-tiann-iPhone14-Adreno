@@ -38,6 +38,9 @@
          front: asked at the first start, never in the background. -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Acceso total al almacenamiento compartido para que iOS (Archivos / Install IPA) vea los .ipa
+         de Android (ej. /storage/emulated/0/iOS_iDroid) sin dependir únicamente del SAF picker. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <!-- The phone's signal, carrier and network type, for iOS's status bar (CellularLink): asked
          when the user turns it on. -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />

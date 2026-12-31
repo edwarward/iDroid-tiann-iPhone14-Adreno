@@ -320,6 +320,10 @@
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
+    <string name="quick_handle_label" translatable="false">iOS</string>
+    <string name="settings_refresh_144" translatable="false">144 Hz</string>
+    <string name="settings_refresh_120" translatable="false">120 Hz</string>
+    <string name="settings_refresh_90" translatable="false">90 Hz</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz: steadier motion and less battery use</string>
     <string name="settings_refresh_30">30 Hz (low-end devices)</string>

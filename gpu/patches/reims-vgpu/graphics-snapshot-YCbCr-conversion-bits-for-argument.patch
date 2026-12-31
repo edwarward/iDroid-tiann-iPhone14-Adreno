@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chacker <CRACK@MacBook-Air.local>
+Date: Sun, 27 Dec 2026 19:57:11 -0500
+Subject: [PATCH] graphics: snapshot YCbCr conversion bits for argument-buffer
+ textures
+
+Encode the host texture word for two-plane, packed video, and XR formats. Keep the matrix from creation for reused surfaces and propagate it to views, retaining the descriptor's swizzled borders.
+
+Signed-off-by: Chacker <CRACK@MacBook-Air.local>
+---
+ guest/bundle/src/RgfxIOSurface.mm | 25 ++++++++++++++++-
+ guest/bundle/src/RgfxTexture.h    |  6 ++++-
+ guest/bundle/src/RgfxTexture.mm   | 45 +++++++++++++++++++++++++------
+ 3 files changed, 66 insertions(+), 10 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
+index 6740d573b27d939b9e86b787a470e8253d2a6df3..64fb505fbb93b4ad4621b985665989394d385925 100644
+--- a/guest/bundle/src/RgfxIOSurface.mm
++++ b/guest/bundle/src/RgfxIOSurface.mm
+@@ -1473,6 +1473,27 @@ void logStaleView(const RgfxSurfaceShadow &view, IOSurfaceRef asked, const char
+ 	return shadow;
+ }
+ 
++// Match reims-vgpu-vulkan's ycbcr_conversion. Re-reading a recycled IOSurface's
++// mutable matrix at argument encoding time can disagree with the host texture.
++static uint16_t conversionBits(uint32_t format, const RgfxSurfaceFacts &facts)
++{
++	uint32_t full;
++	switch (format) {
++	case 500: case 540: full = '420f'; break;
++	case 503: case 542: full = '444f'; break;
++	case 505: case 543: full = 'xf20'; break;
++	default: return 0;
++	}
++	uint16_t word = facts.surface_pixel_format == full ? 1u << 13 : 0u;
++	switch (facts.ycbcr_matrix) {
++	case RGFX_YCBCR_MATRIX_ITU_R_709_2:
++	case RGFX_YCBCR_MATRIX_SMPTE_240M_1995: word |= 1u << 14; break;
++	case RGFX_YCBCR_MATRIX_ITU_R_2020: word |= 2u << 14; break;
++	default: break; // absent or ITU-R 601
++	}
++	return word;
++}
++
+ /// The wire shape of `d`, as RgfxTexture maps a descriptor.
+ RgfxTextureDescriptor wireDescriptor(MTLTextureDescriptor *d)
+ {
+@@ -1860,9 +1881,10 @@ + (instancetype)textureWithDescriptor:(MTLTextureDescriptor *)descriptor
+ 		                    (unsigned long)origin.x, (unsigned long)origin.y, (unsigned long)plane));
+ 		return nil;
+ 	}
++	const RgfxSurfaceFacts facts = shadow->facts();
+ 	RgfxCreated created = serializer->createTextureFromIOSurface(
+ 	    [(RgfxResource *)shadow->buffer rgfxObjId], p.offset + offset, p.pitch, shadow->surfaceId,
+-	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, shadow->facts());
++	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, facts);
+ 	if (created.resource_id == 0) {
+ 		// No resource id left: no texture, as Metal answers one it cannot make.
+ 		logNoTexture(surface, "resource id", "every texture resource id is taken");
+@@ -1883,6 +1905,7 @@ + (instancetype)textureWithDescriptor:(MTLTextureDescriptor *)descriptor
+ 		return nil;
+ 	}
+ 	keepView(shadow);
++	t->_rgfxYCbCr = conversionBits(desc.pixel_format, facts);
+ 	t->_shadow = std::move(shadow);
+ 	t->_plane = plane;
+ 	t->_offset = offset;
+diff --git a/guest/bundle/src/RgfxTexture.h b/guest/bundle/src/RgfxTexture.h
+index 28d8e279432908524c993a0169ed1ebe3f53874a..b537371fdfbd04372c8dbe057d770b2484a8e084 100644
+--- a/guest/bundle/src/RgfxTexture.h
++++ b/guest/bundle/src/RgfxTexture.h
+@@ -111,7 +111,11 @@ const RgfxTextureShareLink *_Nullable rgfxOfferedTextureShare(uint64_t kextFeatu
+ - (NSString *)formattedDescription:(NSUInteger)indent;
+ @end
+ 
+-@interface RgfxTexture : RgfxResource <MTLTextureImplementation>
++@interface RgfxTexture : RgfxResource <MTLTextureImplementation> {
++@protected
++	// TextureWord bits 13-15, captured with the surface facts sent to the host.
++	uint16_t _rgfxYCbCr;
++}
+ 
+ /// MTLTextureSPI's `swizzleKey`, which the system's GL renderer asks of every texture it samples
+ /// or draws to: the four channels of `swizzle`, one byte each, red lowest, as Metal's x86 devices
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 7c5979803c5968a35037195612e9eb0cdb11b786..51c5196abe53588e7eb5676ccbf1c87c46f0698a 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -2222,19 +2222,47 @@ - (MTLTextureSwizzleChannels)swizzle
+ 	    static_cast<MTLTextureSwizzle>((_desc.swizzle >> 24) & 0xff));
+ }
+ 
++// Three bits per component for transparent black, opaque black and white,
++// after the descriptor swizzle (metal2vulkan::metal::sampler::border_texels).
++static uint32_t rgfxBorderTexels(uint32_t swizzle, unsigned rgb, bool alpha)
++{
++	const uint32_t channel[] = {0, 7, 4, rgb >= 2 ? 4u : 0u, rgb >= 3 ? 4u : 0u, alpha ? 6u : 7u};
++	uint32_t bits = 0;
++	for (unsigned c = 0; c != 4; ++c) {
++		const unsigned sw = (swizzle >> (8 * c)) & 0xffu;
++		if (sw < 6)
++			bits |= channel[sw] << (3 * c);
++	}
++	return bits;
++}
++
+ - (MTLResourceID)gpuResourceID
+ {
+ 	RgfxEscapes(self, RGFX_BUFFER_ESCAPED_RESOURCE_ID);
+ 	MTLResourceID rid;
+ 	rid._impl = _resourceId;
+-	// A compute kernel needs the format to decode the unsigned image behind the
+-	// argument. metal2vulkan's TextureWord for the unswizzled plane: the format,
+-	// bit 12 for no alpha, alpha one at every border, red (and green) one at white.
+-	const uint64_t format = _desc.pixel_format;
+-	if (_resourceId != 0 && (format == kRgfxR10UnormX6 || format == kRgfxRG10UnormX12)) {
+-		const uint64_t border = (7 << 9) | (1 << 2) | (format == kRgfxRG10UnormX12 ? 1 << 5 : 0);
+-		rid._impl |= (format << 48) | (((1 << 12) | border) << 32);
+-	}
++	if (_resourceId == 0)
++		return rid;
++	// The low half indexes the descriptor arrays. A shader taking a handle from
++	// an argument buffer reads the texture shape from the upper half.
++	const uint32_t format = _desc.pixel_format;
++	unsigned rgb = 3;
++	bool alpha = false;
++	uint32_t conversion = 0;
++	switch (format) {
++	case kRgfxR10UnormX6: rgb = 1; break;
++	case kRgfxRG10UnormX12: rgb = 2; break;
++	case 500: case 503: case 505: // converted YCbCr
++	case 540: case 542: case 543: // raw two-plane codes
++		conversion = _rgfxYCbCr;
++		break;
++	case 550: case 552: case 553: alpha = true; break; // RGB10A8 and BGRA10 XR
++	case 554: case 555: case 240: case 241: break; // BGR10 XR and packed 422
++	default: return rid;
++	}
++	const uint32_t word = (format << 16) | conversion | (alpha ? 0u : 1u << 12) |
++	                      rgfxBorderTexels(_desc.swizzle, rgb, alpha);
++	rid._impl |= static_cast<uint64_t>(word) << 32;
+ 	return rid;
+ }
+ 
+@@ -2441,6 +2469,7 @@ - (MTLHazardTrackingMode)hazardTrackingMode
+ 		view->_rgfxEscape = __atomic_load_n(&_rgfxEscape, __ATOMIC_RELAXED);
+ 		// A view of a texture over an IOSurface writes and reads the surface's texels.
+ 		view->_rgfxSurfaceRoot = _rgfxSurfaceRoot;
++		view->_rgfxYCbCr = _rgfxYCbCr;
+ 		view->_parentLevel = static_cast<NSUInteger>(base);
+ 		view->_parentSlice = subrange ? slices.location : 0;
+ 		view->_rgfxPvrtcBlocks = _rgfxPvrtcBlocks;

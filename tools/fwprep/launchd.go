@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v41\n"
+const launchdPruneVersion = "p1-2-v44-mail-game\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -111,9 +111,10 @@ var launchdDisabledLabels = []string{
 	"com.apple.nfcd",
 
 	// OTA / crash reporters / daemons that immediately brk on unsupported host features.
+	// com.apple.mobile.softwareupdated is kept on demand in launchdReenabledLabels below so
+	// softwareupdateservicesd does not fail lookup (error 3) during Software Update checks/sizing.
 	"com.apple.OTACrashCopier",
 	"com.apple.OTATaskingAgent",
-	"com.apple.mobile.softwareupdated",
 	"com.apple.DumpBasebandCrash",
 	"com.apple.terminusd",
 
@@ -189,16 +190,15 @@ var launchdDisabledLabels = []string{
 	"com.apple.backupd",
 	"com.apple.ind",
 	"com.apple.ndoagent",
+	// Requires SEP/BAA hardware attestation keys (AKS returns kReturnUnsupported / -536870201).
+	// Apple Account sign-in also hits ADIProvisioningEnd -43004 and LAContext -26276 in akd.
 	"com.apple.devicecheckd",
-	"com.apple.amsengagementd",
 	"com.apple.watchlistd",
 	"com.apple.sportsd",
 	"com.apple.itunescloudd",
-	"com.apple.icloudmailagent",
 	"com.apple.atc",
 	"com.apple.biomesyncd",
 	"com.apple.videosubscriptionsd",
-	"com.apple.gamed",
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
@@ -259,6 +259,8 @@ var launchdDisabledLabels = []string{
 
 // iOS 和 iPadOS 按需启动账户相关服务，手表仍沿用原有的禁用策略。
 var accountServiceLabels = []string{
+	"com.apple.icloudmailagent",
+	"com.apple.gamed",
 	"com.apple.cloudd",
 	"com.apple.apsd",
 	"com.apple.appleaccountd",
@@ -416,11 +418,13 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.intelligentroutingd",
 	"com.apple.generativeexperiencesd",
 	"com.apple.amsaccountsd",
+	"com.apple.amsengagementd",
 	"com.apple.appstored",
 	"com.apple.itunesstored",
 	"com.apple.jetpackassetd",
 	"com.apple.duetexpertd",
 	"com.apple.mobileassetd",
+	"com.apple.mobile.softwareupdated",
 	"com.apple.bookassetd",
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
@@ -1159,6 +1163,17 @@ func jobCmd(args []string) (result error) {
 	if len(restored) == 0 {
 		if err := syncRestoredJobs(*root, nil); err != nil {
 			packagesErr = errors.Join(packagesErr, fmt.Errorf("optional firmware jobs are still registered: %w", err))
+		}
+	}
+	// Not worth a boot: what it cannot restore stays as it was. What it did restore goes to
+	// the log, as the only trace of an owner lost.
+	if phoneRoot(*root) {
+		res, err := repairOwners(*root, []verifiedFileSpec{keychainOwnerSpec})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot restore the keychain's owner: %v\n", err)
+		}
+		if res.repaired > 0 {
+			fmt.Fprintf(os.Stderr, "fwprep: restored the owner of %d keychain files\n", res.repaired)
 		}
 	}
 	stageErr := stageSystemApps(*root)

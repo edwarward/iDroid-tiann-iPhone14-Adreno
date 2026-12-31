@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chacker <CRACK@MacBook-Air.local>
+Date: Sat, 26 Dec 2026 19:44:34 -0500
+Subject: [PATCH] graphics: preserve shared event signals across dealt command
+ buffer chunks
+
+Signed-off-by: Chacker <CRACK@MacBook-Air.local>
+---
+ crates/reims-vgpu/src/graphics/decode/cmdbuf.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+index e173438a12aaa105fb027098bdc2b75de933e14f..f47c219c55cca7f421d3343c13bab263f9cf2367 100644
+--- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+@@ -883,6 +883,9 @@ struct Walked<P: Platform> {
+     /// The blocks whose caches' buffers the walk named an object over
+     /// ([`GraphicsDecoder::note_over_cache`]).
+     over: Vec<u64>,
++    /// Shared event signals recorded by the chunk, in stream order, so dealt walks do not lose
++    /// signals emitted on a helper thread before `add_submitted_handler` runs.
++    signals: Vec<SharedSignal>,
+     /// How what the host did for the walk fails the command buffer ([`GraphicsDecoder::failed`]).
+     failure: Failure,
+     /// What the walk named of objects whose create the host refused ([`GraphicsDecoder::told`]).
+@@ -3934,6 +3937,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
+                 named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
+                 over: std::mem::take(&mut *self.over_caches.borrow_mut()),
++                signals: std::mem::take(&mut *self.shared_signals.borrow_mut()),
+                 failure: self.failed.take(),
+                 told: self.told.take(),
+                 firsts: self.firsts.take(),
+@@ -3989,6 +3993,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 shapes: std::mem::take(&mut *self.shapes_written.borrow_mut()),
+                 named: std::mem::take(&mut *self.shapes_named.borrow_mut()),
+                 over: std::mem::take(&mut *self.over_caches.borrow_mut()),
++                signals: std::mem::take(&mut *self.shared_signals.borrow_mut()),
+                 failure: self.failed.take(),
+                 told: self.told.take(),
+                 firsts: self.firsts.take(),
+@@ -4077,6 +4082,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+                 shapes,
+                 named,
+                 over,
++                signals,
+                 failure,
+                 told,
+                 firsts: (compute, render),
+@@ -4097,6 +4103,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             }
+             self.laid_written.borrow_mut().extend(written);
+             self.shapes_written.borrow_mut().extend(shapes);
++            self.shared_signals.borrow_mut().extend(signals);
+             let mut seen = self.shapes_named.borrow_mut();
+             for shape in named {
+                 if !seen.contains(&shape) {

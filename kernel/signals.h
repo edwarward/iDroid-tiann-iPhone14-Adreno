@@ -132,6 +132,11 @@ ThreadHost* self_thread();     // valid on any host thread after thread_prepare
 // teardown while looking up a peer so its ThreadHost and host_tid stay live).
 bool thread_with_port(uint32_t port, void (*fn)(ThreadHost* th, void* ctx), void* ctx);
 
+// Marks a newly created thread as standing in a kernel startup call with its initial
+// guest register frame (`th->fast_uc`) until it enters guest code, so peer thread_suspend
+// and thread_get_state never time out while the thread waits in host startup paths.
+void thread_startup_enter(ThreadHost* th);
+void thread_startup_leave(ThreadHost* th);
 // kill -PWR PID from outside: every thread of the process logs where its guest code is
 // (the program counter and the frames' return addresses; in a system call, the call's).
 // For a system that has stopped doing something: what each thread waits in.

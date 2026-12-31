@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -32,8 +33,9 @@ import java.util.Locale;
  * SurfaceFlinger's presented frame rate.
  */
 final class PerformanceOverlay extends TextView {
-    private static final long SAMPLE_MS = 1000;
+    private static final long SAMPLE_MS = 250;
     private static final String FILE = "perf-overlay";
+    private final DeliveryRate rate = new DeliveryRate();
 
     static final class Sample {
         final boolean valid;
@@ -79,8 +81,12 @@ final class PerformanceOverlay extends TextView {
 
     private final PanelView panel;
     private boolean running;
-    private boolean wasConnected;
+    private boolean wasConnected, wasOn;
+    private long nextSample;
     private long sampledAt, displayFrames, linkFrames;
+    private String lastPath;
+    private int lastPrimary = -1, lastSecondary, lastMode, lastRequest;
+    private boolean lastConnected, lastOn, lastAppsGpu;
     private String path, driver;
 
     private final Runnable sample = new Runnable() {
@@ -88,14 +94,17 @@ final class PerformanceOverlay extends TextView {
         public void run() {
             if (!running) return;
             update();
-            postDelayed(this, SAMPLE_MS);
+            // Keep the four readings on a stable cadence. Skip missed ticks after a stall.
+            long now = SystemClock.uptimeMillis();
+            nextSample += SAMPLE_MS;
+            if (nextSample <= now) nextSample = now + SAMPLE_MS;
+            postDelayed(this, nextSample - now);
         }
     };
 
     PerformanceOverlay(Context context, PanelView panel) {
         super(context);
         this.panel = panel;
-        setTextColor(0xF2FFFFFF);
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         setTypeface(Typeface.MONOSPACE);
         setGravity(Gravity.CENTER);
@@ -105,11 +114,29 @@ final class PerformanceOverlay extends TextView {
         setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         int horizontal = dp(10), vertical = dp(6);
         setPadding(horizontal, vertical, horizontal, vertical);
+        applyTheme();
+        setVisibility(View.GONE);
+    }
+
+    private boolean isNight() {
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private void applyTheme() {
+        boolean night = isNight();
+        setTextColor(night ? 0xFFFFFFFF : 0xFF000000);
         GradientDrawable background = new GradientDrawable();
-        background.setColor(0xB3000000);
+        background.setColor(night ? 0xCC000000 : 0xEBFFFFFF);
+        background.setStroke(Math.max(1, dp(0.75f)), night ? 0x88FFFFFF : 0x88000000);
         background.setCornerRadius(dp(8));
         setBackground(background);
-        setVisibility(View.GONE);
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyTheme();
     }
 
     @Override
@@ -137,6 +164,7 @@ final class PerformanceOverlay extends TextView {
             return;
         }
         setVisibility(View.VISIBLE);
+        applyTheme();
         requestApplyInsets();
         if (running) return;
         removeCallbacks(sample);
@@ -146,6 +174,7 @@ final class PerformanceOverlay extends TextView {
         resetWindow(DisplayLink.frames(), state);
         path = state.connected ? null : "offline";
         renderWaiting(state);
+        nextSample = SystemClock.uptimeMillis() + SAMPLE_MS;
         postDelayed(sample, SAMPLE_MS);
     }
 
@@ -164,6 +193,8 @@ final class PerformanceOverlay extends TextView {
         displayFrames = displays;
         linkFrames = state.linkFrames;
         wasConnected = state.connected;
+        wasOn = state.panelOn;
+        rate.reset();
     }
 
     private void update() {
@@ -171,24 +202,37 @@ final class PerformanceOverlay extends TextView {
         long displays = DisplayLink.frames();
         PanelView.PerformanceSnapshot state = panel.performanceSnapshot();
         boolean reconnected = !wasConnected && state.connected;
-        if (reconnected) {
-            driver = readDriver();
+        if (reconnected || (state.panelOn && !wasOn)) {
+            if (reconnected) driver = readDriver();
             resetWindow(displays, state);
             path = null;
             renderWaiting(state);
             return;
         }
-        if (driver == null && displays > displayFrames) driver = readDriver();
+        if (driver == null && displays > displayFrames && !"GPU".equals(path)) driver = readDriver();
+        long elapsed = now - sampledAt;
+        long count = displays > displayFrames ? displays - displayFrames : state.linkFrames - linkFrames;
         Sample s = Sample.compute(displayFrames, displays, linkFrames, state.linkFrames,
-                now - sampledAt, state.connected, path, driver);
+                elapsed, state.connected, path, driver);
         sampledAt = now;
         displayFrames = displays;
         linkFrames = state.linkFrames;
         wasConnected = state.connected;
+        wasOn = state.panelOn;
         path = s.path;
         if (!s.valid) {
+            rate.reset();
             renderWaiting(state);
             return;
+        }
+        if (!state.connected || !state.panelOn) {
+            rate.reset();
+            path = state.connected ? null : "offline";
+            s = new Sample(true, false, 0, 0, path);
+        } else if (s.mixed) {
+            rate.reset();
+        } else if (s.path != null) {
+            s = new Sample(true, false, rate.add(s.path, count, elapsed), 0, s.path);
         }
         renderSample(s, state);
     }
@@ -219,18 +263,46 @@ final class PerformanceOverlay extends TextView {
     }
 
     private void renderWaiting(PanelView.PerformanceSnapshot state) {
+        lastPrimary = -1;
         String first = String.format(Locale.US, "Deliv -- | %s | %s",
                 formatMode(modeHz()), state.connected ? "sampling" : "offline");
         setText(first + "\n" + secondLine(state));
     }
 
     private void renderSample(Sample s, PanelView.PerformanceSnapshot state) {
-        setText(formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
+        boolean appsGpu = false;
+        BootStats boot = Kernel.stats;
+        if ("CPU/link".equals(s.path) && driver != null && !driver.isEmpty() && boot != null
+                && state.panelOn && state.connected && Device.current(getContext()) == Device.PHONE) {
+            synchronized (boot) {
+                appsGpu = boot.gpu && !boot.serviceGpu && boot.child != null && boot.child.isAlive();
+            }
+        }
+        // Avoid formatting two lines and invalidating the TextView for identical readings.
+        int primary = Math.round(s.primaryFps), secondary = Math.round(s.secondaryFps), mode = modeHz();
+        if (primary == lastPrimary && secondary == lastSecondary && mode == lastMode
+                && state.requestedHz == lastRequest && state.connected == lastConnected
+                && state.panelOn == lastOn && appsGpu == lastAppsGpu && java.util.Objects.equals(s.path, lastPath))
+            return;
+        lastPrimary = primary;
+        lastSecondary = secondary;
+        lastMode = mode;
+        lastRequest = state.requestedHz;
+        lastConnected = state.connected;
+        lastOn = state.panelOn;
+        lastAppsGpu = appsGpu;
+        lastPath = s.path;
+        String detail = appsGpu ? "Apps GPU/" + driver + " | Req " + requestedRate(state) : secondLine(state);
+        setText(formatFirstLine(s, mode) + "\n" + detail);
+    }
+
+    private static String requestedRate(PanelView.PerformanceSnapshot state) {
+        return state.requestedHz > 0 ? state.requestedHz + " Hz" : "--";
     }
 
     private static String secondLine(PanelView.PerformanceSnapshot state) {
         return String.format(Locale.US, "Req %s | Link %s | Panel %s",
-                state.requestedHz > 0 ? state.requestedHz + " Hz" : "--",
+                requestedRate(state),
                 state.connected ? "up" : "down",
                 state.panelOn ? "on" : "off");
     }

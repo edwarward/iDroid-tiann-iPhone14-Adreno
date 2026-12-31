@@ -103,6 +103,14 @@ final class PanelLink {
     private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     final Keyboard keyboard = new Keyboard(this);
     private Thread reader, writer;
+    private volatile int frameHz;
+    private PanelFrameHints frameHints;  // reader only, created lazily on the bitmap path
+
+    void frameRate(int hz) { frameHz = hz; }
+
+    private void endFrameHints() {
+        if (frameHints != null) frameHints.close();
+    }
 
     PanelLink(Listener listener, android.content.Context context, Gamepad gamepad) {
         this.listener = listener;
@@ -161,6 +169,10 @@ final class PanelLink {
         if (r != null) r.interrupt();
         if (w != null) w.interrupt();
         if (ms != null) ms.quit();
+    }
+
+    synchronized boolean canInput() {
+        return running && socket != null && inputReady;
     }
 
     synchronized boolean beginInput(int generation) {
@@ -283,6 +295,14 @@ final class PanelLink {
         try (HostSocket s = HostSocket.connect(path)) {
             s.getOutputStream().write(keys(PAGE_CONSUMER, usage, true, usage, false).array());
         }
+    }
+
+    // Same iOS chord as VolumeKeys. Queue the release under the same lock so it
+    // cannot follow a reconnect or leave the side button held on another link.
+    synchronized void screenshot() {
+        if (!canInput()) return;
+        keyPair(PAGE_CONSUMER, USAGE_POWER, true, VolumeKeys.VOLUME_UP, true);
+        keyPair(PAGE_CONSUMER, VolumeKeys.VOLUME_UP, false, USAGE_POWER, false);
     }
 
     void tapReturn() {
@@ -427,15 +447,27 @@ final class PanelLink {
         // Only the reader touches the bytes. Publish before the callback so a
         // concurrent handoff can drop the cache without interrupting this read.
         frameBuffer = pixels;
+        // Measure the payload read, copy and submission, excluding the idle wait for a header.
+        int hz = frameHz;
+        long start = hz > 0 ? System.nanoTime() : 0;
         in.readFully(pixels.array(), 0, size);
         if (!running) return;
         pixels.rewind();
-        if (!listener.onFrame(width, height, pixels)) releaseFrameBuffer();
+        if (!listener.onFrame(width, height, pixels)) {
+            releaseFrameBuffer();
+            endFrameHints();
+        } else if (hz > 0 && android.os.Build.VERSION.SDK_INT >= 31) {
+            if (frameHints == null) frameHints = new PanelFrameHints();
+            frameHints.report(context, hz, System.nanoTime() - start);
+        } else {
+            endFrameHints();
+        }
     }
 
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
         int attempt = 0;
         while (running) {
             boolean notified = false;
@@ -466,12 +498,13 @@ final class PanelLink {
                     // stop() can retire this reader during a read. Don't allocate a
                     // picture for a retired link, or dispatch pixels it just finished.
                     if (!running) return;
-                    ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                    h.rewind();
                     int magic = h.getInt(), a = h.getInt(), b = h.getInt(), c = h.getInt();
                     if (magic == POWER) {
                         if (a != power || b != rate) {
                             power = a;
                             rate = b;
+                            if (a == 0) endFrameHints();
                             listener.onPower(this, a != 0, b);
                         }
                         int level = c > 0 && c <= 65537 ? ((c - 1) * 100 + 32768) / 65536 : -1;
@@ -526,6 +559,7 @@ final class PanelLink {
             } catch (IOException e) {
                 // Not running yet, or gone: try again.
             } finally {
+                endFrameHints();
                 releaseFrameBuffer();
                 sensors.off();
                 synchronized (this) {

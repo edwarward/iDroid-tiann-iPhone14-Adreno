@@ -40,6 +40,7 @@ final class VideoDecoderLink implements Closeable {
     private final File path;
     private final boolean mac;
     private final int available;
+    private final int peerLimit;
     private LocalSocket bound;
     private final HashSet<LocalSocket> current = new HashSet<>(); // guarded by this
     private volatile boolean closed;
@@ -48,6 +49,7 @@ final class VideoDecoderLink implements Closeable {
         this.path = path;
         this.mac = mac;
         available = Build.VERSION.SDK_INT >= 29 ? capabilities(mac) : 0;
+        peerLimit = mac || supportsOverlap(available) ? 2 : 1;
     }
 
     boolean supportsFlag(String flag) {
@@ -116,14 +118,17 @@ final class VideoDecoderLink implements Closeable {
             if (e.errno != OsConstants.ENOENT) throw new IOException(e);
         }
         LocalSocket socket = new LocalSocket(LocalSocket.SOCKET_STREAM);
+        LocalServerSocket listener = null;
         try {
             socket.bind(new LocalSocketAddress(path.getPath(), LocalSocketAddress.Namespace.FILESYSTEM));
             bound = socket;
-            LocalServerSocket listener = new LocalServerSocket(socket.getFileDescriptor());
-            new Thread(() -> serve(listener), "video-link").start();
+            listener = new LocalServerSocket(socket.getFileDescriptor());
+            final LocalServerSocket server = listener;
+            new Thread(() -> serve(server), "video-link").start();
         } catch (IOException | RuntimeException e) {
             if (bound != null) path.delete();
             bound = null;
+            if (listener != null) try { listener.close(); } catch (IOException ignored) {}
             socket.close();
             throw e;
         }
@@ -142,7 +147,6 @@ final class VideoDecoderLink implements Closeable {
         for (LocalSocket peer : current) shutdown(peer);
         if (bound != null) {
             shutdown(bound); // wake accept(); the listener thread owns the descriptors
-            path.delete();
         }
     }
 
@@ -151,10 +155,9 @@ final class VideoDecoderLink implements Closeable {
             while (!closed) {
                 LocalSocket peer = listener.accept();
                 synchronized (this) {
-                    // The macOS wallpaper player prepares the next loop while
-                    // the current one is still playing. Never queue a new
-                    // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    // A player can prepare its next stream while the old decoder
+                    // is still draining. Never queue behind a paused stream.
+                    if (closed || current.size() >= peerLimit) {
                         peer.close();
                         continue;
                     }
@@ -239,18 +242,33 @@ final class VideoDecoderLink implements Closeable {
                     MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 : MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8);
     }
 
+    // The handshake precedes the codec headers. Permit one overlapping
+    // session only if every codec we offer has a second hardware instance.
+    private static boolean supportsOverlap(int mask) {
+        if ((mask & (AvcProtocol.AVC | AvcProtocol.HEVC)) == 0) return false;
+        if ((mask & AvcProtocol.AVC) != 0 && instances(MediaFormat.MIMETYPE_VIDEO_AVC, false) < 2)
+            return false;
+        return (mask & AvcProtocol.HEVC) == 0 || (instances(MediaFormat.MIMETYPE_VIDEO_HEVC, false) >= 2
+                && instances(MediaFormat.MIMETYPE_VIDEO_HEVC, true) >= 2);
+    }
+
     private static boolean supports(String mime, boolean tenBit) {
+        return instances(mime, tenBit) > 0;
+    }
+
+    private static int instances(String mime, boolean tenBit) {
         try {
             MediaFormat format = new MediaFormat();
             format.setString(MediaFormat.KEY_MIME, mime);
             outputFormat(format, mime, tenBit);
-            return select(format, mime, tenBit) != null;
+            MediaCodecInfo info = select(format, mime, tenBit);
+            return info == null ? 0 : Math.max(1, info.getCapabilitiesForType(mime).getMaxSupportedInstances());
         } catch (RuntimeException unavailable) {
-            return false;
+            return 0;
         }
     }
 
-    private static String select(MediaFormat format, String mime, boolean tenBit) {
+    private static MediaCodecInfo select(MediaFormat format, String mime, boolean tenBit) {
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || info.isAlias() || !info.isHardwareAccelerated() || info.isSoftwareOnly())
                 continue;
@@ -272,25 +290,25 @@ final class VideoDecoderLink implements Closeable {
                     format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
                     if (!caps.isFormatSupported(format)) format.setInteger(MediaFormat.KEY_COLOR_FORMAT, required);
                 }
-                return info.getName();
+                return info;
             }
         }
         return null;
     }
 
     static MediaCodec decoder(MediaFormat format, String mime, boolean tenBit) throws IOException {
-        String name = select(format, mime, tenBit);
+        MediaCodecInfo info = select(format, mime, tenBit);
         // AVC can crop its last 16-line macroblock row. Probe the coded height
         // only if the visible size was refused, then still require an exact crop.
-        if (name == null && MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)) {
+        if (info == null && MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)) {
             int height = format.getInteger(MediaFormat.KEY_HEIGHT);
             int codedHeight = (height + 15) & ~15;
             if (height != codedHeight) {
                 format.setInteger(MediaFormat.KEY_HEIGHT, codedHeight);
-                name = select(format, mime, tenBit);
+                info = select(format, mime, tenBit);
             }
         }
-        if (name != null) return MediaCodec.createByCodecName(name);
+        if (info != null) return MediaCodec.createByCodecName(info.getName());
         if (tenBit) Log.w(TAG, "No hardware decoder with advertised P010 output for " + mime);
         throw new IOException("No compatible hardware decoder");
     }

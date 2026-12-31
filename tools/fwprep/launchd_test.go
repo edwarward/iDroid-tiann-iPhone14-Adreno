@@ -173,8 +173,10 @@ func TestDNSJob(t *testing.T) {
 // v38 disabled imagent (#1627).
 // v39 still disabled mediaanalysisd (#3703).
 // v40 kept com.apple.icloud.fmflocatord.
+// v41 disabled com.apple.amsengagementd (App Store queries com.apple.xpc.amsengagementd).
+// v42 disabled com.apple.mobile.softwareupdated (softwareupdateservicesd queries it for updates/sizing).
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", "p1-2-v39-noapp\n", "p1-2-v40\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", "p1-2-v39-noapp\n", "p1-2-v40\n", "p1-2-v41\n", "p1-2-v42\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -264,13 +266,14 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	const chronodKey = "/System/Library/LaunchDaemons/com.apple.chronod.plist"
 	onDemand := []string{
+		"com.apple.icloudmailagent", "com.apple.gamed",
 		"com.apple.corespeechd",
 		"com.apple.sirittsd",
 		"com.apple.photoanalysisd", "com.apple.mediaanalysisd",
 		"com.apple.siriactionsd", "com.apple.linkd",
 		"com.apple.intelligentroutingd", "com.apple.generativeexperiencesd",
-		"com.apple.amsaccountsd", "com.apple.appstored", "com.apple.itunesstored",
-		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd",
+		"com.apple.amsaccountsd", "com.apple.amsengagementd", "com.apple.appstored", "com.apple.itunesstored",
+		"com.apple.jetpackassetd", "com.apple.duetexpertd", "com.apple.mobileassetd", "com.apple.mobile.softwareupdated",
 		"com.apple.cloudd", "com.apple.apsd", "com.apple.appleaccountd",
 		"com.apple.appleidsetupd", "com.apple.akd", "com.apple.cdpd",
 		"com.apple.followupd", "com.apple.adid", "com.apple.ctkd",

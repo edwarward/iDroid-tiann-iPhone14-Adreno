@@ -42,6 +42,8 @@ import java.util.Locale;
  * Where the site's answer is not read, the API is asked all the same.
  */
 final class UpdateCheck {
+    // This standalone panel is updated only by replacing the signed APK from the host.
+    private static final boolean RELEASE_CHECKS = false;
     static final String REPO = UpdateSite.REPO;
     // Gone to where the site's answer is not read: with a count of answers to an address.
     private static final String API = "https://api.github.com/repos/" + REPO + "/releases/";
@@ -118,6 +120,10 @@ final class UpdateCheck {
 
     /** Asks GitHub on a thread of its own; the answer comes on the main thread. */
     static void check(Context c, Result result) {
+        if (!RELEASE_CHECKS) {
+            result.done(null, null);
+            return;
+        }
         final String current = currentVersion(c);
         final boolean chinese = AppLanguage.locale(c).getLanguage().equals("zh");
         final boolean beta = beta(c);
@@ -362,6 +368,7 @@ final class UpdateCheck {
      * build's has the release page instead: skipped, the next change's would be offered).
      */
     static void offer(Activity a, Release r, boolean atLaunch) {
+        if (!RELEASE_CHECKS) return;
         TextView notes = new TextView(a);
         notes.setText(r.notes.isEmpty() ? a.getString(R.string.update_no_notes) : r.notes);
         notes.setTextSize(14);

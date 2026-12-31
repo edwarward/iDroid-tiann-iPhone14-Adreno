@@ -75,6 +75,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -308,6 +309,7 @@ static uint64_t record_now_ns() {
 }
 
 constexpr uint64_t kProducer = offsetof(RgfxRingHeader, producer);
+constexpr uint64_t kCompletedSeqno = offsetof(RgfxRingHeader, completed_seqno);
 constexpr uint64_t kConsumer = offsetof(RgfxRingHeader, consumer);
 constexpr uint64_t kConsumerIdle = offsetof(RgfxRingHeader, consumer_idle);
 constexpr uint64_t kArmed = offsetof(RgfxRingHeader, armed);
@@ -338,7 +340,9 @@ bool peer_gone(int fd) {
 struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
-  uint64_t completed = 0;      // the last command buffer its completion ring says is complete
+  uint64_t completed = 0;      // every command buffer up to this one is complete
+  std::set<uint64_t> ahead;    // those past it that finished alone: a failure can come ahead of
+                               // earlier buffers that still run, and says nothing of them
   uint64_t posted_seen = 0;    // -v: the submission ring's producer at the last look (0: none yet)
 };
 
@@ -464,6 +468,8 @@ class Host {
       window.mode_width = static_cast<uint16_t>(display->width());
       window.mode_height = static_cast<uint16_t>(display->height());
       rvg_android_set_native_window(display->window());
+      const RvgAndroidAhbSink ahb_sink = display->ahb_sink();
+      rvg_android_set_ahb_sink(&ahb_sink);
       config.window = &window;
     }
     if (ram_size_) config.memory_map = &ram_map;
@@ -1251,8 +1257,8 @@ class Host {
             uint64_t producer = load64(complete + kProducer);
             if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
-            const bool moved = note_completed(*c, q, complete, producer, &deferred_logs);
-            if (moved) queue_waiters_.completed(q.create.obj_id, q.completed);
+            const uint64_t moved = note_completed(*c, q, complete, producer, &deferred_logs);
+            if (moved) queue_waiters_.completed(q.create.obj_id, moved);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
               c->wakes++;
@@ -2378,6 +2384,23 @@ class Host {
         if (type == RGFX_CMD_TEXTURE_FROM_IOSURFACE && size >= sizeof(RgfxTextureFromIOSurface)) {
           RgfxTextureFromIOSurface texture;
           memcpy(&texture, struct_in, sizeof texture);
+          if (g_trace && (texture.desc.width == 640 || texture.desc.pixel_format == 500 ||
+                          texture.desc.pixel_format == 503 || texture.desc.pixel_format == 505)) {
+            RgfxSurfaceFacts f = {};
+            if (size >= RGFX_SURFACE_FACTS_OFFSET + sizeof(f))
+              memcpy(&f, struct_in + RGFX_SURFACE_FACTS_OFFSET, sizeof f);
+            say("iosurf-tex %s: obj=#%llx surf=%u plane=%u %ux%u pf=%u usage=%u opt=0x%x off=%#llx bpr=%llu "
+                "fmt=0x%08x('%c%c%c%c') planes=%u chroma_off=%#llx chroma_bpr=%llu mat=%u",
+                c.name.c_str(), (unsigned long long)(texture.obj_id & 0xffff),
+                texture.iosurface_id, texture.plane, texture.desc.width, texture.desc.height,
+                texture.desc.pixel_format, texture.desc.usage, texture.desc.options,
+                (unsigned long long)texture.offset, (unsigned long long)texture.bytes_per_row,
+                f.surface_pixel_format,
+                (char)((f.surface_pixel_format >> 24) & 0xff), (char)((f.surface_pixel_format >> 16) & 0xff),
+                (char)((f.surface_pixel_format >> 8) & 0xff), (char)(f.surface_pixel_format & 0xff),
+                f.plane_count, (unsigned long long)f.chroma_offset,
+                (unsigned long long)f.chroma_bytes_per_row, f.ycbcr_matrix);
+          }
           constexpr uint32_t kShaderRead = 1;
           if (texture.desc.usage == kShaderRead && !wait_for_surface_writers(c, texture.iosurface_id, gone))
             return kIOReturnAborted;  // no view was posted
@@ -2653,8 +2676,21 @@ class Host {
       }
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
+        // The guest took the completion of buffer in[1]. Where it was awake the device raised no
+        // interrupt for it, so the service thread may not have seen it: the locks waiting for the
+        // write go on here. The buffers before it are complete as far as the ring says.
+        uint64_t through = in[1];  // of a queue that is gone, whose buffers nothing waits for
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          for (Queue& q : c.queues) {
+            if (q.create.obj_id != in[0]) continue;
+            finished(q, load64(region_ + q.create.complete_offset + kCompletedSeqno), in[1]);
+            through = q.completed;
+            queue_waiters_.completed(in[0], std::max(through, in[1]));
+          }
+        }
         std::lock_guard<std::mutex> hold(surface_lock_);
-        surface_writes_.retire(in[0], in[1]);
+        surface_writes_.retire(in[0], through, in[1]);
         // Keep current lifetime/disconnect progress wakes separate from writer targeting.
         if (surface_retire_waiters_) surface_changed_.notify_all();
         return kIOReturnSuccess;
@@ -2905,11 +2941,24 @@ class Host {
     kinds_[obj_id] = memoryless ? static_cast<char>(toupper(kind)) : kind;
   }
 
-  bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
-                      std::vector<std::string>* deferred_logs) {
+  // Buffer `seqno` of the queue finished, and every one up to `through` (lock_ held). Whether
+  // that was news.
+  static bool finished(Queue& q, uint64_t through, uint64_t seqno) {
+    const uint64_t was = q.completed;
+    q.completed = std::max(was, through);
+    q.ahead.erase(q.ahead.begin(), q.ahead.upper_bound(q.completed));
+    const bool alone = seqno > q.completed && q.ahead.insert(seqno).second;
+    if (q.ahead.size() > kAheadMost) q.ahead.erase(q.ahead.begin());
+    return alone || q.completed != was;
+  }
+  static constexpr size_t kAheadMost = 1024;  // (a queue whose every buffer fails)
+
+  // The highest of the buffers whose completion is new, 0 where none is.
+  uint64_t note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
+                          std::vector<std::string>* deferred_logs) {
     const uint64_t data = q.create.complete_data_size;
-    if (!data || producer - q.last_producer > data) return false;  // (overrun: nothing to read whole)
-    bool moved = false;
+    if (!data || producer - q.last_producer > data) return 0;  // (overrun: nothing to read whole)
+    uint64_t moved = 0;
     for (uint64_t at = q.last_producer; at + 8 <= producer;) {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
@@ -2925,10 +2974,11 @@ class Host {
       if (words[0] == RGFX_EVT_CB_COMPLETE && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
-        if (h.seqno > q.completed) {
-          q.completed = h.seqno;
-          moved = true;
-        }
+        uint32_t status = 0;
+        if (words[1] >= sizeof(RgfxCbComplete))
+          memcpy(&status, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data) +
+                              offsetof(RgfxCbComplete, status), sizeof status);
+        if (finished(q, status == RGFX_CB_OK ? h.seqno : 0, h.seqno)) moved = std::max(moved, h.seqno);
         RgfxCbComplete done;
         if (g_verbose && words[1] >= sizeof done) {
           memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
@@ -3281,16 +3331,29 @@ class Host {
   }
 
   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
-  // is gone.
+  // is gone. The device writes the ring's completed_seqno before the buffer's record, and raises
+  // no interrupt where the guest is awake, so the ring may tell before the service thread has looked.
   bool still_runs(uint64_t queue, uint64_t seqno) {
+    const Queue* q = queue_of(queue);
+    return q && completed_through(*q) < seqno && !q->ahead.count(seqno);
+  }
+  // Whether the buffer finished alone: one before it may still run (lock_ held).
+  bool finished_alone(uint64_t queue, uint64_t seqno) {
+    const Queue* q = queue_of(queue);
+    return q && completed_through(*q) < seqno;
+  }
+  uint64_t completed_through(const Queue& q) const {
+    return std::max(q.completed, load64(region_ + q.create.complete_offset + kCompletedSeqno));
+  }
+  const Queue* queue_of(uint64_t queue) const {
     // QueueCreate admits only IDs in the owning context's range.
     const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
     for (auto& [id, c] : clients_) {
       if (c->context != context) continue;
       for (const Queue& q : c->queues)
-        if (q.create.obj_id == queue) return q.completed < seqno;
+        if (q.create.obj_id == queue) return &q;
     }
-    return false;
+    return nullptr;
   }
 
   // A read-only IOSurface view can reach the compositor before another context's
@@ -3313,7 +3376,8 @@ class Host {
     auto next_check = start + kPeerCheck;
     for (;;) {
       if (c.closed) return false;
-      auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+      auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); },
+                                     [&](uint64_t queue, uint64_t seq) { return finished_alone(queue, seq); });
       if (!pending || std::chrono::steady_clock::now() >= deadline) {
         if (pending) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
         // Completion can beat detach and the periodic peer check. Honor the
@@ -3630,7 +3694,8 @@ class Host {
       auto next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
       std::unique_lock<std::mutex> queues(lock_);
       while (result == kIOReturnSuccess) {
-        auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+        auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); },
+                                       [&](uint64_t queue, uint64_t seq) { return finished_alone(queue, seq); });
         if (!pending) break;
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
@@ -4198,7 +4263,7 @@ class Host {
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
   static constexpr uint64_t kSwapWaitMaxMs = 60000;  // the most of a swap's wait a present adds to it
-  static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
+  static constexpr int kHiddenPresentWaitMs = 100;  // paces backgrounded-app presents to ~10 Hz while bounding evented iOS surface bursts well below 1024 MiB surface RAM
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say, g_guest_work_hint};
@@ -4348,7 +4413,7 @@ int main(int argc, char** argv) {
   const char* driver = nullptr;
   bool adapt = false;
   uint32_t mode_width = 1170, mode_height = 2532;
-  uint64_t surface_ram_mib = 1024;
+  uint64_t surface_ram_mib = 512;
   int present_wait_ms = 0;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
@@ -4404,7 +4469,7 @@ int main(int argc, char** argv) {
             "                [--trace-frames] [--trace-pipelines] [--no-frame-hint] [--no-guest-work-hint]\n"
             "                [--driver DIR] [--adapt] [--present-wait-ms MS] SOCKET\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
-            "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
+            "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (512; 0: none,\n"
             "                   every surface is copied)\n"
             "  --trace          -v, and a line for each command buffer the GPU completed: when it ran, how\n"
             "                   long, its encoders, each render pass's first colour, load, store and draws\n"

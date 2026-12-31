@@ -222,15 +222,10 @@ final class Kernel {
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
         if (device == Device.PHONE) {
-            android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
-            int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
-                display = Device.phoneDisplay(c, points, quality).effective(extra);
-                // Drawn on the CPU, every pixel is the processor's to draw and the link's to
-                // carry: the same layout at 2x has 4/9 of 3x's. --phone-display in
-                // ikernel.args still decides either.
-                lighter = Device.phoneDisplay(c, points, 2).effective(extra);
+                // Match the GPU host even when an older build saved a 3x layout.
+                display = Gpu.PHONE_DISPLAY.effective(extra);
+                lighter = display;
             } catch (IllegalArgumentException e) {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
@@ -384,12 +379,19 @@ final class Kernel {
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
-        if (device.ios()) Locales.reduceTransparency(c, root, cpuDisplay);
+        if (device.ios()) {
+            boolean softwareHome = device == Device.PHONE && gpu.contains("backboardd")
+                    && gpu.contains("SpringBoard");
+            Locales.reduceTransparency(c, root, cpuDisplay || softwareHome, softwareHome);
+        }
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         if (device == Device.PHONE || device == Device.MAC) {
+            if (device == Device.PHONE && decoders.isEmpty()) {
+                java.util.Collections.addAll(decoders, "--avc-decoder", "--hevc-decoder");
+            }
             video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }

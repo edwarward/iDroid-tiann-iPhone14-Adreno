@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Chacker <CRACK@MacBook-Air.local>
+Date: Mon, 28 Dec 2026 02:02:04 -0500
+Subject: [PATCH] Android: bound Shared allocations independently of the
+ IOSurface aperture
+
+The Android host maps only surface pages. A 256 MiB mapping left no room for the next 16 MiB region during WebKit playback. Permit an explicit host allowance up to 128 MiB extra, capped at 384 MiB, without expanding the surface map or the guest working set.
+
+Signed-off-by: Chacker <CRACK@MacBook-Air.local>
+---
+ crates/reims-vgpu/src/graphics.rs | 37 +++++++++++++++++++++++++++++--
+ 1 file changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index a359d4db8e54bc492a9c796cd89a9e630043242c..1245a50b3d932886e1211b384b2ddf8bb4cac3a4 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -430,7 +430,8 @@ pub struct GraphicsConfig {
+     /// answers `recommendedMaxWorkingSetSize` from the RAM the map holds (`device_info`'s
+     /// `lane_working_set`). The host memory the GPU's device holds for the guest beside the map
+     /// is at most the RAM the map holds (`ApiPlatform::limit_host_memory`), and unbounded with
+-    /// none. The pages stay the guest's RAM, mapped, while the device lives and after it, as
++    /// none. On Android a surface-only map may opt into bounded extra room for Shared blocks
++    /// via IDROID_GPU_HOST_LIMIT_MIB. The pages stay mapped while the device lives and after it, as
+     /// [`MemoryMap::push_with_file`] says: a host that discards guest RAM (a balloon,
+     /// hot-unplug) gives none.
+     pub memory_map: Option<MemoryMap>,
+@@ -526,6 +527,31 @@ fn deferred_budget(features: u64, own_memory: u64) -> u64 {
+     own_memory / 4
+ }
+ 
++// Android passes the IOSurface aperture, not a VM's whole RAM. Limit Shared
++// allocations separately without changing the map, pool span or Metal working set.
++// Only an explicitly requested, bounded increase is allowed on a mapped device.
++#[cfg(any(target_os = "android", test))]
++fn android_host_limit(mapped: Option<u64>, requested_mib: Option<&str>) -> Option<u64> {
++    let bytes = mapped?;
++    let request = requested_mib.and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
++    let ceiling = bytes.saturating_add(128 << 20).min(384 << 20);
++    Some(bytes.max((u64::from(request) << 20).min(ceiling)))
++}
++
++#[test]
++fn android_surface_aperture_is_not_the_shared_allocation_limit() {
++    let map = Some(256 << 20);
++    assert_eq!(android_host_limit(None, Some("384")), None);
++    assert_eq!(android_host_limit(map, None), map);
++    assert_eq!(android_host_limit(map, Some("0")), map);
++    assert_eq!(android_host_limit(map, Some("invalid")), map);
++    assert_eq!(android_host_limit(map, Some("320")), Some(320 << 20));
++    assert_eq!(android_host_limit(map, Some("384")), Some(384 << 20));
++    assert_eq!(android_host_limit(map, Some("4096")), Some(384 << 20));
++    assert_eq!(android_host_limit(Some(64 << 20), Some("384")), Some(192 << 20));
++    assert_eq!(android_host_limit(Some(512 << 20), Some("384")), Some(512 << 20));
++}
++
+ /// The bytes every IOSurface device cache may hold together (`SurfaceCaches::set_cache_budget`),
+ /// of a GPU whose own memory's budget is `own_memory` ([`GpuDevice::own_memory_budget`], read
+ /// once at the device's start, past the guest's RAM where QEMU preallocated it): half of it where
+@@ -1047,7 +1073,14 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 .map(|map| map.ranges().iter().map(|r| r.physical_length).sum::<u64>())
+                 .filter(|&bytes| bytes > 0);
+             // Before the device is made, which takes the limit as it is made.
+-            platform.limit_host_memory(guest_ram);
++            #[cfg(target_os = "android")]
++            let host_limit = android_host_limit(
++                guest_ram,
++                std::env::var("IDROID_GPU_HOST_LIMIT_MIB").ok().as_deref(),
++            );
++            #[cfg(not(target_os = "android"))]
++            let host_limit = guest_ram;
++            platform.limit_host_memory(host_limit);
+             // The device the decoder drives, and its caps blob, which the guest bundle reads
+             // before it makes any queue. A host with no GPU device cannot run the lane.
+             let gpu_device = platform.metal_device(None).ok_or(Error::HostResources)?;

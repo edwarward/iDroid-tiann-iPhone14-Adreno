@@ -3,6 +3,11 @@
 package dev.idroid.panel;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.Context;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -16,6 +21,8 @@ import android.view.WindowManager;
 import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
 
 /**
  * The iPhone (or the Apple Watch: Device) that runs on this device: boots it (Kernel) and shows its screen, on the whole
@@ -58,6 +65,10 @@ public class MainActivity extends Activity {
     private android.os.PowerManager powerManager;
     private Object thermalListener;
     private boolean powerSave;
+    private final PanelMemory panelMemory = new PanelMemory();
+    private final ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+    private boolean memoryCap;
+    private long nextMemoryCheck;
     private int thermalStatus;
     private boolean hasSyncedRefresh;
     private int lastRefreshDisplayId;
@@ -142,8 +153,20 @@ public class MainActivity extends Activity {
         thermalStatus = Build.VERSION.SDK_INT >= 29 ? currentThermalStatus() : 0;
     }
 
+    // Use the existing panel sampling timer. No per-frame queries, process scans or GC requests.
+    private void checkMemory() {
+        if (!phone) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now < nextMemoryCheck) return;
+        nextMemoryCheck = now + 4000;
+        ActivityManager am = getSystemService(ActivityManager.class);
+        if (am == null) return;
+        am.getMemoryInfo(memory);
+        memoryCap = panelMemory.update(memory.totalMem, memory.availMem, memory.threshold, memory.lowMemory);
+    }
+
     private boolean isDisplayRateCapped() {
-        return powerSave || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
+        return powerSave || memoryCap || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
     }
 
     @SuppressWarnings("deprecation")
@@ -174,6 +197,9 @@ public class MainActivity extends Activity {
         if (!(modeHz > 0f || liveHz > 0f)) return;
         int displayId = d.getDisplayId();
         boolean capped = isDisplayRateCapped();
+        if (phone && panel != null)
+            panel.displayBudget(memoryCap || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled()),
+                    Math.round(modeHz > 0 ? modeHz : liveHz));
         boolean unchanged = hasSyncedRefresh
                 && displayId == lastRefreshDisplayId
                 && Float.floatToIntBits(modeHz) == Float.floatToIntBits(lastRefreshModeHz)
@@ -481,8 +507,14 @@ public class MainActivity extends Activity {
             macControls.reloadPrefs();
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
         } else {
-            // Physical keys must reach dispatchKeyEvent before an Android IME.
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            if (device == Device.PHONE) {
+                // Allow Android soft IME (SHOW_IMPLICIT) without shrinking PhoneDisplay / Vulkan swapchain.
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+                getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+            } else {
+                // Physical keys must reach dispatchKeyEvent before an Android IME.
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
+            }
             if (device == Device.PAD || device == Device.HOMEVIEW) content = panel.withZoomButton();
             else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
             if (tv) content = withTvControls(panel, content);
@@ -506,12 +538,11 @@ public class MainActivity extends Activity {
         if (!watch) Installer.recover(this);
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         if (device == Device.PHONE) {
-            quickActions = new GuestQuickActions(this, panel);
+            quickActions = new GuestQuickActions(this, panel, performance);
             bootHelp = new BootHelp(this);
         }
         if (savedInstanceState == null) handleQuickActions(getIntent());
         else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
-        UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
     @Override
@@ -558,6 +589,7 @@ public class MainActivity extends Activity {
      * not known, so nothing is done rather than a Home that a swipe from the left did not ask for.
      */
     private void backUnseen() {
+        if (quickActions != null && quickActions.close()) return;
         if (tv && panel.showsIos()) {
             panel.tvPress(TvRemote.BACK);
             return;
@@ -619,6 +651,7 @@ public class MainActivity extends Activity {
 
                     @Override
                     public void onBackStarted(BackEvent e) {
+                        if (quickActions != null && quickActions.isOpen()) return;
                         int swipeEdge = e.getSwipeEdge();
                         boolean left = swipeEdge == BackEvent.EDGE_LEFT;
                         boolean rightForIos = swipeEdge == BackEvent.EDGE_RIGHT && rightEdgeForwardsToIos(MainActivity.this);
@@ -645,6 +678,7 @@ public class MainActivity extends Activity {
                     public void onBackInvoked() {
                         boolean wasFollowing = following, wasFromEdge = fromEdge;
                         following = fromEdge = false;
+                        if (quickActions != null && quickActions.close()) return;
                         if (wasFollowing) panel.backEnd(true);
                         // An edge swipe meant for iOS that iOS did not take is no Home either.
                         else if (!wasFromEdge || !panel.showsIos()) backWithoutGesture();
@@ -735,7 +769,9 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_NEXT: usage = PanelLink.USAGE_NEXT; break;
             case KeyEvent.KEYCODE_MEDIA_PREVIOUS: usage = PanelLink.USAGE_PREVIOUS; break;
             case KeyEvent.KEYCODE_VOLUME_MUTE: usage = PanelLink.USAGE_MUTE; break;
-            default: return super.dispatchKeyEvent(e);
+            default:
+                if (!watch && !mac && panel != null && panel.handleImeKeyEvent(e)) return true;
+                return super.dispatchKeyEvent(e);
         }
         // A watch has no volume keys: this device's turn its Digital Crown, one way each, and
         // go on turning it while held (the crown is pressed, and the side button, on the case).
@@ -809,6 +845,7 @@ public class MainActivity extends Activity {
     static final String BOTTOM_ROOM = "bottom-gesture-room";
     static final String RIGHT_EDGE_HOME = "right-edge-home";
     static final String PIN_SCREEN = "pin-screen";
+    static final String GUEST_FULLSCREEN = "guest-fullscreen";
     private boolean pinAttemptedThisResume;
 
     /**
@@ -819,12 +856,15 @@ public class MainActivity extends Activity {
      * iPad, Watch, and Mac guests preserve their existing right-edge Back behavior.
      */
     static boolean rightEdgeForwardsToIos(android.content.Context c) {
-        return Device.current(c) == Device.PHONE
-                && !c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(RIGHT_EDGE_HOME, true);
+        android.content.SharedPreferences p = c.getSharedPreferences("panel", MODE_PRIVATE);
+        return Device.current(c) == Device.PHONE && (p.getBoolean(GUEST_FULLSCREEN, false)
+                || !p.getBoolean(RIGHT_EDGE_HOME, true));
     }
 
     private boolean wantsScreenPin() {
-        return Device.current(this) == Device.PHONE
+        return Build.VERSION.SDK_INT < 37
+                && Device.current(this) == Device.PHONE
+                && hasWindowFocus()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PIN_SCREEN, false);
     }
 
@@ -844,19 +884,17 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Toggles Android Screen Pinning to block Android Home, Recents, and notification shade swipes. */
-    void toggleScreenPin() {
-        if (isScreenPinned()) {
-            unpinIfPinned();
-            return;
-        }
-        try {
-            startLockTask();
-        } catch (IllegalStateException | SecurityException e) {
-            android.util.Log.w("iDroid", "startLockTask unavailable", e);
-            android.widget.Toast.makeText(this, R.string.nav_pin_unavailable,
-                    android.widget.Toast.LENGTH_LONG).show();
-        }
+    /** VIP is reversible fullscreen presentation. Android keeps its emergency edge gestures. */
+    boolean isGuestFullscreen() {
+        return phone && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(GUEST_FULLSCREEN, false);
+    }
+
+    void toggleGuestFullscreen() {
+        getSharedPreferences("panel", MODE_PRIVATE).edit()
+                .putBoolean(GUEST_FULLSCREEN, !isGuestFullscreen()).apply();
+        applyImmersiveMode();
+        if (panel != null) panel.refreshGestureExclusion();
+        syncPerformanceOverlay(isInPictureInPictureMode());
     }
 
     /**
@@ -867,7 +905,7 @@ public class MainActivity extends Activity {
      * at most, plus 4: a touch on the picture's own edge is iOS's, one in the strip Android's.
      */
     private boolean leavesRoomAtTop() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE && !isGuestFullscreen()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(STATUS_ROOM, false);
     }
 
@@ -877,7 +915,7 @@ public class MainActivity extends Activity {
      */
     private boolean leavesRoomAtBottom() {
         return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
-                && !keepsNavigationBar()
+                && !isGuestFullscreen() && !keepsNavigationBar()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(BOTTOM_ROOM, false);
     }
 
@@ -887,7 +925,7 @@ public class MainActivity extends Activity {
      * reveal Android's bar instead (three-button navigation, or gestures on some devices).
      */
     private boolean keepsNavigationBar() {
-        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE
+        return Build.VERSION.SDK_INT >= 30 && Device.current(this) == Device.PHONE && !isGuestFullscreen()
                 && getSharedPreferences("panel", MODE_PRIVATE).getBoolean(NAV_BAR, false);
     }
 
@@ -1186,8 +1224,26 @@ public class MainActivity extends Activity {
         if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
     }
 
+    private static final String PANEL_ROTATION = "quick-actions-rotation";
+
+    int panelRotation() {
+        int mode = getSharedPreferences("panel", MODE_PRIVATE).getInt(PANEL_ROTATION, 0);
+        return mode == 1 || mode == 2 ? mode : 0;
+    }
+
+    void setPanelRotation(int mode) {
+        getSharedPreferences("panel", MODE_PRIVATE).edit().putInt(PANEL_ROTATION, mode).apply();
+        syncRequestedOrientation();
+    }
+
     private void applyRequestedOrientation(int orientation) {
         if (watch || mac || isFinishing() || isDestroyed() || isInPictureInPictureMode()) return;
+        // Keep following iOS in the background so Auto restores its latest lock state.
+        if (phone) {
+            int mode = panelRotation();
+            if (mode == 1) orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+            if (mode == 2) orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+        }
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
             panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
@@ -1203,7 +1259,7 @@ public class MainActivity extends Activity {
 
     private void syncPerformanceOverlay(boolean inPip) {
         if (performance == null) return;
-        boolean hidden = !resumed || inPip
+        boolean hidden = !resumed || inPip || isGuestFullscreen()
                 || (macControls != null && (macControls.isBarOpen() || macControls.isBlackedOut()));
         performance.sync(hidden);
     }
@@ -1305,6 +1361,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Reattach to an existing boot without starting a recurring root shell.
+        if (Kernel.started()) BackgroundService.start(this);
         if (!isFinishing() && (AppLanguage.needsRefresh(this)
                 || appliedThemeMode != ThemePrefs.mode(this))) {
             if (pendingQuickActions) {
@@ -1315,6 +1373,7 @@ public class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        checkMemory();
         refreshPowerState();
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
@@ -1404,8 +1463,8 @@ public class MainActivity extends Activity {
                 pinAttemptedThisResume = true;
                 try {
                     startLockTask();
-                } catch (IllegalStateException | SecurityException e) {
-                    android.util.Log.w("iDroid", "auto startLockTask unavailable", e);
+                } catch (Throwable ignored) {
+            android.util.Log.w("iDroid", "auto startLockTask unavailable", ignored);
                 }
             }
         } else {
@@ -1647,6 +1706,7 @@ public class MainActivity extends Activity {
         @Override
         public void run() {
             panel.sampleFrames();
+            checkMemory();
             syncDisplayRefreshRate();
             if (bootHelp != null && resumed && !isInPictureInPictureMode()) bootHelp.update();
             float v = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / (float) maxVolume;
@@ -1812,6 +1872,7 @@ public class MainActivity extends Activity {
     private void stopLink() {
         linkRetiring = false;
         link.stop();
+        if (phone && memoryCap) panel.trimHiddenFrame();
         link = new PanelLink(panel, this, gamepad);
         panel.setLink(link);
     }

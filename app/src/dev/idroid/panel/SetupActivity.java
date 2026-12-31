@@ -137,7 +137,6 @@ public final class SetupActivity extends Activity {
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         else if (bootRefused()) step = Step.GPU;
         else if (Setup.needsMacGuide(this)) step = Step.FIRST_BOOT;
-        UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
     @Override
@@ -760,6 +759,11 @@ public final class SetupActivity extends Activity {
         if (Kernel.hasFirmware(this)) {
             item(R.string.firmware_title, getString(R.string.firmware_installed), GREEN);
             return;
+        }
+        // Si el firmware está vacío pero hay bóveda externa, restaurar automáticamente (0 descargas repetidas).
+        if (!Kernel.hasFirmware(this) && FirmwareDownload.have(this) == 0 && FirmwareDownload.VAULT.exists()) {
+            FirmwareDownload.restoreFromVault(this);
+            main.post(this::render);
         }
         next.setEnabled(false);
         String total = Setup.bytes(FirmwareDownload.total(this));

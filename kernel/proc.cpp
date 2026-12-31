@@ -174,6 +174,7 @@ struct Proc {
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
   TaskHold hold;                  // pid_suspend: its guest threads stand still (signals.h)
+  int64_t held_since_ns;          // steady_clock ns when hold.held became 1 (0 if not held)
   std::atomic<uint32_t> spawn_state;  // 0: loading, 1: dyld published, 2: failed/exited
   int32_t spawn_err;                  // Darwin errno when spawn_state == 2
   bool spawn_pending;                 // START_SUSPENDED parent exclusively owns slot/reap until commit
@@ -215,6 +216,7 @@ struct Proc {
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
   DirtyState dirty;               // whether it is at work, as it says itself (jetsam spares it)
+  MemoryStatus memstat;           // jetsam priority, assertions, managed flag, relaunch behavior
   TaskSuppressionPolicy task_suppression;  // TASK_SUPPRESSION_POLICY (macOS)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
@@ -247,6 +249,7 @@ struct Table {
   void* slots[8];                // shared kernel objects other modules keep (by name below)
   int32_t next_pid;
   std::atomic<MemoryPressure> pressure;  // shared percentage and sample validity
+  std::atomic<int64_t> panel_hidden_since_ns;  // steady_clock ns when last panel client disconnected (0 if visible)
   std::atomic<uint32_t> sb_tweak_crashes;  // consecutive startup crashes of tweak-injected SpringBoard
   std::atomic<int64_t> sb_last_exec_ns;    // steady_clock ns of last SpringBoard exec
   bool sb_culprit_exact;                   // true if sb_culprit came directly from a crash backtrace
@@ -425,6 +428,8 @@ void finish_cleanup(int slot, int task, int32_t pid) {
     if (p.pid != pid || (p.task_gone && !p.cleanup_pending)) return;
   }
   ipc::task_destroy(task, pid);
+  // Once pid 1 is gone a process comes here that still runs its last steps: it keeps its surfaces.
+  if (!g->procs[0].exited) iosurface::process_gone(pid);
   shm::Hold h(g->lock);
   Proc& p = g->procs[slot];
   if (p.pid != pid) return;
@@ -1477,9 +1482,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   trap::end_open_exec();
   ILOG(kLoad, "exec %s: fd0 %s", resolved, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
-  iosurface::reset();
   gpu::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
+  iosurface::reset();
   commpage::install();
   loader::Image exe;
   if (int e = loader::map_executable(resolved, &exe)) {
@@ -1852,6 +1857,10 @@ bool is_protected_daemon(const char* path) {
   static constexpr std::string_view kProtectedPaths[] = {
       "/usr/libexec/idroid-installd",
       "/usr/libexec/idroid-dns",
+      "/usr/libexec/idroid-location",
+      "/usr/libexec/idroid-cellular",
+      "/usr/libexec/idroid-anisette",
+      "/usr/libexec/idroid-nacd",
       "/usr/libexec/cameracaptured",
   };
   const std::string_view p(path);
@@ -1873,7 +1882,8 @@ bool is_protected_daemon(const char* path) {
       "syslogd",              "bluetoothd",          "wifid",            "WirelessRadioManager",
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
-      "idroid-dns",           "cameracaptured",
+      "idroid-dns",           "idroid-location",     "idroid-cellular",  "idroid-anisette",
+      "idroid-nacd",          "cameracaptured",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -1886,6 +1896,20 @@ bool is_protected_daemon(const char* path) {
 }
 
 namespace {
+
+// These XPC services can be marked clean between requests belonging to a
+// single login, store transaction or video session. Keep them out of the
+// opportunistic swap and idle sweeps. Critical reclaim still applies.
+bool session_service(std::string_view path) {
+  if (path.starts_with("/usr/libexec/") || path.starts_with("/System/Library/")) {
+    auto name = path.substr(path.rfind('/') + 1);
+    return name == "akd" || name == "appleaccountd" || name == "accountsd" ||
+           name == "amsaccountsd" || name == "appstored" || name == "itunesstored" ||
+           name == "videocodecd" || name == "gamed" || name == "appstoreagent" ||
+           name == "storekitd" || name == "cloudd";
+  }
+  return false;
+}
 
 bool is_webkit_helper(std::string_view gp) {
   return gp.find("com.apple.WebKit.WebContent") != std::string_view::npos ||
@@ -1920,6 +1944,31 @@ bool is_early_shed_appex(const char* path) {
          bundle.find("Complication") != std::string_view::npos;
 }
 
+bool foreground_application(int32_t pid) {
+  if (!g || pid <= 0) return false;
+  shm::Hold h(g->lock);
+  const Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid <= 0 || p->task_role != 1 ||
+      __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) ||
+      p->memstat.current_effective_priority() <= MemoryStatus::kPrioElevatedInactive) return false;
+  const std::string_view path(p->path);
+  const size_t bundle = path.rfind(".app/");
+  return bundle != path.npos && path.find('/', bundle + 5) == path.npos &&
+         path.find(".appex/") == path.npos;
+}
+
+bool active_application(const char* suffix) {
+  if (!g) return false;
+  shm::Hold h(g->lock);
+  for (auto& p : g->procs) {
+    if (!p.used || p.exited || p.host_pid <= 0 || !std::string_view(p.path).ends_with(suffix)) continue;
+    const int priority = p.memstat.current_effective_priority();
+    const bool held = __atomic_load_n(&p.hold.held, __ATOMIC_ACQUIRE) != 0;
+    return !held && priority > MemoryStatus::kPrioElevatedInactive;
+  }
+  return false;
+}
+
 ShedLevels shed_levels(long total_kb) {
   ShedLevels l{12, 12, 6, 3};
   if (total_kb <= 0) return l;
@@ -1936,6 +1985,8 @@ ShedLevels shed_levels(long total_kb) {
 int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
   if (!path) return -1;
   const std::string_view gp(path);
+  if (pct >= levels.critical_pct &&
+      (session_service(gp) || gp.ends_with("/com.apple.WebKit.GPU"))) return -1;
   if (gp.find(".appex/") != std::string_view::npos) {
     if (is_webkit_helper(gp)) return pct < levels.severe_pct ? 1 : -1;
     if (is_early_shed_appex(path)) return 0;  // on-demand: restarted when asked again
@@ -1957,15 +2008,316 @@ int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free
   const ShedLevels levels = shed_levels(total_kb);
   if (pct < levels.severe_pct) return 16;
   if (pct < levels.ondemand_pct) return 8;
-  if (pct >= 35 || early_appex <= 16) return 0;
+  if (pct >= 35 || early_appex <= 0) return 0;
 
   // Above the low-memory threshold, shed only the excess. With 17 live
   // extensions and high swap use, one brings the count back to 16. A full
   // batch would give chronod up to seven more extensions to restart.
   const long used = swap_total_kb > swap_free_kb && swap_free_kb >= 0
                         ? swap_total_kb - swap_free_kb : 0;
-  const int limit = used * 100 / total_kb >= 25 ? 16 : 32;
+  const bool swapping = used * 100 / total_kb >= 25;
+  // Start with two idle providers per tick before an 8 GB host reaches
+  // the 1.2 GB batch threshold. Keep interactive and daemon tiers intact.
+  if (swapping && avail_kb < 1536L * 1024) return std::min(2, early_appex);
+  const int limit = swapping ? 16 : 32;
   return std::clamp(early_appex - limit, 0, 8);
+}
+
+SwapPressurePolicy swap_pressure_policy(long total_kb, long avail_kb, long swap_total_kb,
+                                        long swap_free_kb, int64_t hidden_for_ns, bool is_mac,
+                                        int live_procs) {
+  SwapPressurePolicy p{};
+  if (total_kb <= 0 || avail_kb < 0 || avail_kb > total_kb) return p;
+  constexpr int64_t kSec = 1000000000LL;
+  const long pct = avail_kb * 100 / total_kb;
+  const long swap_used = (swap_total_kb > swap_free_kb && swap_free_kb >= 0)
+                             ? (swap_total_kb - swap_free_kb)
+                             : 0;
+  const long swap_used_pct = swap_used * 100 / total_kb;
+  const ShedLevels levels = shed_levels(total_kb);
+  const bool hidden_long = hidden_for_ns >= 30 * kSec;
+
+  if (!is_mac) {
+    // Scale suspended user-app LRU retention with host RAM capacity (rounded GiB: ~5-6 on 6 GB,
+    // ~7-8 on 8 GB, ~11 on 12 GB, ~15 on 16 GB phones) so higher-RAM devices keep recent apps
+    // warm for instant switching and SpringBoard scene-snapshot transitions, while keeping
+    // helper .apps bounded separately and dropping smoothly under tighter RAM pressure.
+    const int ram_gb = static_cast<int>((total_kb + 512L * 1024) / (1024L * 1024));
+    if (pct < levels.severe_pct) {
+      p.keep_suspended_apps = 1;
+      p.keep_suspended_helpers = 0;
+      p.min_suspended_ns = 15 * kSec;
+      p.swap_budget = 4;
+    } else if (pct < levels.ondemand_pct) {
+      p.keep_suspended_apps = std::clamp((ram_gb + 1) / 3, 2, 6);
+      p.keep_suspended_helpers = 0;
+      p.min_suspended_ns = 45 * kSec;
+      p.swap_budget = 4;
+    } else if (hidden_long && (swap_used_pct >= 25 || pct < 30)) {
+      p.keep_suspended_apps = pct < 18 ? std::clamp((ram_gb + 1) / 3, 2, 6)
+                                       : std::clamp((ram_gb + 1) / 2, 3, 9);
+      p.keep_suspended_helpers = 0;
+      p.min_suspended_ns = 60 * kSec;
+      p.swap_budget = 4;
+    } else if (swap_used_pct >= 40 && pct < 35) {
+      p.keep_suspended_apps = std::clamp((ram_gb * 3 + 2) / 4, 4, 12);
+      p.keep_suspended_helpers = 1;
+      p.min_suspended_ns = 180 * kSec;
+      p.swap_budget = 4;
+    }
+  }
+
+  // Require either tight host MemAvailable (< 22%) or bloated guest process count (> 140 in
+  // foreground, > 110 in background) before shedding idle daemons on system-wide swap alone,
+  // so another Android app's zram usage never triggers daemon shedding during a clean iOS boot.
+  const bool fg_daemon_pressure =
+      swap_used_pct >= 45 && (pct < 22 || (pct < 28 && live_procs > 140));
+  const bool bg_daemon_pressure =
+      hidden_long && swap_used_pct >= 25 && pct < 35 && (live_procs == 0 || live_procs > 110);
+  if (fg_daemon_pressure || bg_daemon_pressure) {
+    p.shed_idle_daemons = true;
+    p.early_appex_limit = 8;
+    if (p.swap_budget < 4) p.swap_budget = 4;
+  }
+
+  if (fg_daemon_pressure || bg_daemon_pressure || (hidden_long && p.swap_budget > 0)) {
+    p.elevated_pressure = true;
+  }
+  return p;
+}
+
+bool is_early_shed_idle_daemon(const char* path, const DirtyState& dirty, int64_t now_ns,
+                               const MemoryStatus& memstat) {
+  if (!path || !*path) return false;
+  if (!(dirty.flags & DirtyState::kTracked)) return false;
+  if (dirty.flags & DirtyState::kLaunching) return false;
+  if (dirty.dirty()) return false;
+  if (memstat.has_assertion()) return false;
+  if ((dirty.flags & DirtyState::kIdleExit) && !memstat.in_idle_band()) return false;
+  const int64_t idle_at_ns = std::max(dirty.clean_at_ns, memstat.idle_since_ns);
+  if (dirty.clean_at_ns <= 0 || idle_at_ns <= 0 || now_ns < idle_at_ns ||
+      (now_ns - idle_at_ns) < DirtyState::kIdleAfterNs) {
+    return false;
+  }
+  if (is_protected_daemon(path) || session_service(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".app/") != std::string_view::npos || gp.find(".appex/") != std::string_view::npos)
+    return false;
+  return gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/");
+}
+
+IdleExitPolicy idle_exit_policy(int64_t uptime_ns, int64_t hidden_for_ns, int live_procs,
+                                bool is_mac) {
+  IdleExitPolicy p{};
+  // XNU disables the long-idle reaper on macOS (MEMORYSTATUS_REAPER_ENABLED_DEFAULT = FALSE).
+  if (is_mac) return p;
+  constexpr int64_t kSec = 1000000000LL;
+  // Let boot and initial migrations settle before proactive idle-exit begins.
+  if (uptime_ns < 90 * kSec) return p;
+  // XNU's long-idle reaper defaults to 300 s (MEMORYSTATUS_REAPER_MIN_AGE_SECS_DEFAULT) below
+  // its ~16% available-page threshold and rescans every 30 s. On ZRAM-backed Android hosts,
+  // kswapd keeps MemAvailable well above 16% while idle boot daemons accumulate >1 GiB of
+  // swap, so we gate by live process count and use 120 s foreground (240 s for kDefer) / 30 s
+  // background (matching XNU's rescan interval) to reclaim one-shot daemons before ZRAM swells.
+  if (hidden_for_ns >= 15 * kSec && live_procs > 65) {
+    p.min_idle_ns = 30 * kSec;
+    p.budget = 3;
+  } else if (live_procs > 80) {
+    p.min_idle_ns = 120 * kSec;
+    p.budget = 2;
+  }
+  return p;
+}
+
+bool is_reapable_idle_exit(const char* path, const DirtyState& dirty, const MemoryStatus& memstat,
+                           int64_t now_ns, int64_t min_idle_ns, bool allow_early_appex) {
+  if (!path || !*path || min_idle_ns <= 0) return false;
+  if (!(dirty.flags & DirtyState::kTracked)) return false;
+  if (!(dirty.flags & DirtyState::kIdleExit)) return false;
+  if (dirty.flags & DirtyState::kLaunching) return false;
+  if (dirty.dirty()) return false;
+  // Match XNU: only processes currently in JETSAM_PRIORITY_IDLE (not promoted via
+  // memorystatus_control, RunningBoard assertions, or elevated inactive band) and with
+  // LOW/UNKNOWN relaunch behavior (MEMORYSTATUS_REAPER_REAP_RELAUNCH_MASK_DEFAULT) are
+  // eligible for proactive idle-exit.
+  if (!memstat.in_idle_band() || memstat.has_assertion() || !memstat.relaunch_reapable())
+    return false;
+  const int64_t base_idle = std::max<int64_t>(min_idle_ns, DirtyState::kIdleAfterNs);
+  const bool deferred = (dirty.flags & (DirtyState::kDefer | DirtyState::kDeferAlways)) != 0;
+  const int64_t need_idle = deferred ? base_idle * 2 : base_idle;
+  const int64_t idle_at_ns = std::max(dirty.clean_at_ns, memstat.idle_since_ns);
+  if (dirty.clean_at_ns <= 0 || idle_at_ns <= 0 || now_ns < idle_at_ns ||
+      (now_ns - idle_at_ns) < need_idle) {
+    return false;
+  }
+  if (is_protected_daemon(path) || session_service(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".appex/") != std::string_view::npos)
+    return allow_early_appex && is_early_shed_appex(path);
+  if (gp.find(".app/") != std::string_view::npos) return false;
+  return gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/");
+}
+
+bool is_reapable_idle_managed_appex(const char* path, const DirtyState& dirty,
+                                    const MemoryStatus& memstat, bool held, int64_t held_since_ns,
+                                    int64_t now_ns, int64_t min_idle_ns) {
+  if (!path || !*path || min_idle_ns <= 0) return false;
+  if (!held || held_since_ns <= 0) return false;
+  if (!memstat.managed()) return false;
+  // Require RunningBoard to have explicitly demoted the extension to JETSAM_PRIORITY_IDLE
+  // with no active assertion, and honor XNU's LOW/UNKNOWN relaunch mask.
+  if (!(memstat.state & MemoryStatus::kEffectiveInit) ||
+      memstat.effective_priority != MemoryStatus::kPrioIdle || memstat.idle_since_ns <= 0 ||
+      memstat.has_assertion() || !memstat.relaunch_reapable()) {
+    return false;
+  }
+  int64_t idle_at_ns = std::max(held_since_ns, memstat.idle_since_ns);
+  const int64_t base_idle = std::max<int64_t>(min_idle_ns, DirtyState::kIdleAfterNs);
+  int64_t need_idle = base_idle;
+  if (dirty.flags & DirtyState::kTracked) {
+    if ((dirty.flags & DirtyState::kLaunching) || dirty.dirty() || dirty.clean_at_ns <= 0)
+      return false;
+    idle_at_ns = std::max(idle_at_ns, dirty.clean_at_ns);
+    if (dirty.flags & (DirtyState::kDefer | DirtyState::kDeferAlways)) need_idle = base_idle * 2;
+  }
+  if (now_ns < idle_at_ns || (now_ns - idle_at_ns) < need_idle) return false;
+  if (is_protected_daemon(path)) return false;
+  const std::string_view gp(path);
+  if (gp.find(".appex/") == std::string_view::npos || is_webkit_helper(gp)) return false;
+  return true;
+}
+
+uint64_t IdleExitHistory::hash(const char* path) {
+  uint64_t h = 1469598103934665603ull;
+  for (const char* s = path; *s; ++s) {
+    h ^= static_cast<uint8_t>(*s);
+    h *= 1099511628211ull;
+  }
+  return h ? h : 1;
+}
+
+bool IdleExitHistory::may_reap(const char* path, int64_t clean_at_ns) {
+  if (!path || !*path || clean_at_ns <= 0) return false;
+  const uint64_t h = hash(path);
+  for (Entry& e : entries_) {
+    if (e.hash != h) continue;
+    if (e.pinned) return false;
+    // A pre-existing sibling instance of the same binary went clean before the reap and is
+    // not a respawn; allow reaping it without false-pinning the path.
+    if (clean_at_ns <= e.last_reap_ns) return true;
+    // Reappeared and went clean again quickly after reaping: held by an auto-reconnecting
+    // live client. Pin it out of proactive idle-exit to avoid respawn storms.
+    if ((clean_at_ns - e.last_reap_ns) < kFastRespawnNs) {
+      e.pinned = true;
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+void IdleExitHistory::reaped(const char* path, int64_t now_ns) {
+  if (!path || !*path) return;
+  const uint64_t h = hash(path);
+  Entry* free_slot = nullptr;
+  Entry* oldest_unpinned = nullptr;
+  Entry* oldest_any = &entries_[0];
+  for (Entry& e : entries_) {
+    if (e.hash == h) {
+      e.last_reap_ns = now_ns;
+      return;
+    }
+    if (!e.hash && !free_slot) free_slot = &e;
+    if (e.hash && !e.pinned && (!oldest_unpinned || e.last_reap_ns < oldest_unpinned->last_reap_ns))
+      oldest_unpinned = &e;
+    if (e.hash && e.last_reap_ns < oldest_any->last_reap_ns) oldest_any = &e;
+  }
+  Entry* dst = free_slot ? free_slot : oldest_unpinned ? oldest_unpinned : oldest_any;
+  *dst = {h, now_ns, false};
+}
+
+namespace {
+
+bool is_protected_suspended_app_base(std::string_view base) {
+  static constexpr std::string_view kProtectedApps[] = {
+      "PosterBoard", "InputUI", "Spotlight", "SpringBoard", "Carousel",
+  };
+  for (std::string_view k : kProtectedApps)
+    if (base == k) return true;
+  return false;
+}
+
+bool is_helper_app_path(std::string_view gp, std::string_view base) {
+  if (!gp.starts_with("/Applications/")) return false;
+  if (base.starts_with("WidgetRenderer_")) return true;
+  if (base.ends_with("ViewService") || base.ends_with("UIService") ||
+      base.ends_with("UISceneService") || base.ends_with("UIServiceApp") ||
+      base.ends_with("Angel") || base.ends_with("RemoteAlert") ||
+      base.ends_with("RemoteAlerts") || base.ends_with("ExtensionContainer") ||
+      base.ends_with("WidgetContainer") || base.ends_with("ExtensionsWrapper")) {
+    return true;
+  }
+  static constexpr std::string_view kHelperApps[] = {
+      "StickerPickerService",
+      "SystemVoiceAssistant",
+      "MailCompositionService",
+      "ScreenshotServicesService",
+      "AuthorizationPromptService",
+      "DDActionsService",
+      "HomeControlService",
+      "PeopleMessageService",
+      "DiagnosticsService",
+      "GameCenterWidgets",
+      "AutoFillSuggestions",
+      "AccountAuthenticationDialog",
+  };
+  for (std::string_view k : kHelperApps)
+    if (base == k) return true;
+  return false;
+}
+
+bool classify_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
+                                      int64_t now_ns, int64_t min_suspended_ns, bool want_helper) {
+  if (!held || held_since_ns <= 0 || now_ns < held_since_ns ||
+      (now_ns - held_since_ns) < min_suspended_ns || !path || !*path) {
+    return false;
+  }
+  const std::string_view gp(path);
+  if (gp.find(".app/") == std::string_view::npos || gp.find(".appex/") != std::string_view::npos)
+    return false;
+  if (gp.starts_with("/System/Library/")) return false;
+  if (is_protected_daemon(path)) return false;
+  // Never shed persistent iOS system UI hosts even if temporarily suspended.
+  const size_t slash = gp.rfind('/');
+  const std::string_view base = slash == std::string_view::npos ? gp : gp.substr(slash + 1);
+  if (is_protected_suspended_app_base(base)) return false;
+  return is_helper_app_path(gp, base) == want_helper;
+}
+
+}  // namespace
+
+bool is_sheddable_suspended_app(const char* path, bool held, int64_t held_since_ns,
+                                int64_t now_ns, int64_t min_suspended_ns) {
+  return classify_sheddable_suspended_app(path, held, held_since_ns, now_ns, min_suspended_ns,
+                                          /*want_helper=*/false);
+}
+
+bool is_sheddable_suspended_helper_app(const char* path, bool held, int64_t held_since_ns,
+                                       int64_t now_ns, int64_t min_suspended_ns) {
+  return classify_sheddable_suspended_app(path, held, held_since_ns, now_ns, min_suspended_ns,
+                                          /*want_helper=*/true);
+}
+
+void set_panel_visible(bool visible) {
+  if (!g) return;
+  if (visible) {
+    g->panel_hidden_since_ns.store(0, std::memory_order_release);
+  } else {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    g->panel_hidden_since_ns.store(now > 0 ? now : 1, std::memory_order_release);
+  }
 }
 
 uint64_t ShedHistory::hash(const char* path) {
@@ -2008,14 +2360,57 @@ namespace {
 // taken a request, exited or become another program. A process needs g->lock to say that it is
 // at work (dirty_control), and this looks and kills in one hold of it, so one that has said so
 // is not killed as an idle one. Returns whether it was killed.
-bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels, int64_t now) {
+bool shed_picked(int32_t pid, pid_t host, int tier, long pct, const ShedLevels& levels,
+                 int64_t now, bool allow_idle_daemon = false) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p || p->exited || p->host_pid != host) return false;
-  const int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
+  int still = shed_tier(p->path, pct, levels, p->dirty.busy(now));
+  if (still < 0 && allow_idle_daemon &&
+      is_early_shed_idle_daemon(p->path, p->dirty, now, p->memstat)) {
+    still = 1;
+  }
   if (still < 0 || still > tier) return false;
   const int32_t before = p->killed_by;
   p->killed_by = kKilledByJetsam;  // first, as sigkill_from
+  if (::kill(host, SIGKILL) == 0) return true;
+  p->killed_by = before;
+  return false;
+}
+
+bool shed_picked_suspended_app(int32_t pid, pid_t host, int64_t expected_held_since_ns,
+                               int64_t now, int64_t min_suspended_ns, bool helper) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid != host) return false;
+  const bool held = __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) != 0;
+  if (!held || p->held_since_ns != expected_held_since_ns) return false;
+  const bool eligible =
+      helper ? is_sheddable_suspended_helper_app(p->path, held, p->held_since_ns, now,
+                                                 min_suspended_ns)
+             : is_sheddable_suspended_app(p->path, held, p->held_since_ns, now, min_suspended_ns);
+  if (!eligible) return false;
+  const int32_t before = p->killed_by;
+  p->killed_by = kKilledByJetsam;
+  if (::kill(host, SIGKILL) == 0) return true;
+  p->killed_by = before;
+  return false;
+}
+
+bool reap_picked_idle_exit(int32_t pid, pid_t host, int64_t now, int64_t min_idle_ns,
+                           bool allow_early_appex = true) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited || p->host_pid != host) return false;
+  const bool held = __atomic_load_n(&p->hold.held, __ATOMIC_ACQUIRE) != 0;
+  const bool ok =
+      is_reapable_idle_exit(p->path, p->dirty, p->memstat, now, min_idle_ns, allow_early_appex) ||
+      (allow_early_appex &&
+       is_reapable_idle_managed_appex(p->path, p->dirty, p->memstat, held, p->held_since_ns, now,
+                                      min_idle_ns));
+  if (!ok) return false;
+  const int32_t before = p->killed_by;
+  p->killed_by = kKilledByJetsam;
   if (::kill(host, SIGKILL) == 0) return true;
   p->killed_by = before;
   return false;
@@ -2048,70 +2443,257 @@ void shed_under_pressure() {
     g->pressure.store(pressure);
     return;
   }
+  static std::atomic<int64_t> first_ns{0};
+  int64_t booted_at = first_ns.load(std::memory_order_relaxed);
+  if (!booted_at) {
+    first_ns.compare_exchange_strong(booted_at, now, std::memory_order_relaxed);
+    booted_at = first_ns.load(std::memory_order_relaxed);
+  }
+  const int64_t uptime_ns = now >= booted_at ? (now - booted_at) : 0;
+  const bool past_boot_grace = uptime_ns >= 60000000000LL;
+  const bool is_mac = identity::mac();
+
   const long pct = pressure.level;
+  const int64_t hidden_since = g->panel_hidden_since_ns.load(std::memory_order_acquire);
+  const int64_t hidden_for = (hidden_since > 0 && now > hidden_since) ? (now - hidden_since) : 0;
 
   // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
   // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
-  // extensions accumulate gigabytes of VmSwap and thrash CPU. Count live restartable
-  // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
-  // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
-  // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
-  // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
+  // extensions, stale suspended apps, and idle daemons accumulate gigabytes of VmSwap and
+  // push core processes (gpu-host, backboardd, SpringBoard) into swap.
   ShedLevels levels = shed_levels(total_kb);
   // A Mac shows its interactive extensions in place: System Settings' panes (the open one's
   // loss reads "Extension process exited") and the desktop's wallpaper providers. macOS has no
   // jetsam for them, so they go only with WebKit's helpers, at the severe level.
-  if (identity::mac()) levels.interactive_pct = levels.severe_pct;
+  if (is_mac) levels.interactive_pct = levels.severe_pct;
   int early_appex = 0;
-  if (pct >= levels.ondemand_pct && pct < 35) {
+  int live_procs = 0;
+  {
     shm::Hold h(g->lock);
     for (const auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      if (is_early_shed_appex(p.path)) ++early_appex;
+      ++live_procs;
+      if (pct >= levels.ondemand_pct && pct < 35 && is_early_shed_appex(p.path)) ++early_appex;
     }
   }
-  const int budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->pressure.store({static_cast<int16_t>(budget && pct >= 20 ? 20 : pct), false});
-  if (!budget) return;
+  SwapPressurePolicy sp = past_boot_grace
+                              ? swap_pressure_policy(total_kb, avail_kb, swap_total_kb, swap_free_kb,
+                                                     hidden_for, is_mac, live_procs)
+                              : SwapPressurePolicy{};
+  const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac);
+  const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const int swap_tier0_cap =
+      (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
+          ? std::clamp(early_appex - sp.early_appex_limit - orig_budget, 0, sp.swap_budget)
+          : 0;
+  const bool report_pressure = (orig_budget > 0 || sp.elevated_pressure) && pct >= 20;
+  g->pressure.store({static_cast<int16_t>(report_pressure ? 20 : pct), false});
+  if (orig_budget <= 0 && sp.swap_budget <= 0 && iep.budget <= 0) return;
 
   struct Victim {
     int32_t pid;
     int32_t host;
     int tier;
+    bool from_swap_policy;
+    int64_t stamp_ns;  // held_since_ns (susp_apps) or clean_at_ns (idle_cands)
     char path[256];
   };
   static thread_local Victim victims[kMaxProcs];
+  static thread_local Victim susp_apps[kMaxProcs];
+  static thread_local Victim susp_helpers[kMaxProcs];
+  static thread_local Victim idle_cands[kMaxProcs];
   int n = 0;
+  int nsusp = 0;
+  int nhelpers = 0;
+  int nidle = 0;
   {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now));
-      if (tier < 0) continue;
-      victims[n].pid = p.pid;
-      victims[n].host = p.host_pid;
-      victims[n].tier = tier;
-      snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
-      ++n;
+      const bool held = __atomic_load_n(&p.hold.held, __ATOMIC_ACQUIRE) != 0;
+      const int64_t sample_now = std::max(now, p.held_since_ns);
+      if (sp.keep_suspended_helpers >= 0 &&
+          is_sheddable_suspended_helper_app(p.path, held, p.held_since_ns, sample_now, 0)) {
+        susp_helpers[nhelpers].pid = p.pid;
+        susp_helpers[nhelpers].host = p.host_pid;
+        susp_helpers[nhelpers].tier = 0;
+        susp_helpers[nhelpers].from_swap_policy = true;
+        susp_helpers[nhelpers].stamp_ns = p.held_since_ns;
+        snprintf(susp_helpers[nhelpers].path, sizeof susp_helpers[nhelpers].path, "%s", p.path);
+        ++nhelpers;
+        continue;
+      }
+      if (sp.keep_suspended_apps >= 0 &&
+          is_sheddable_suspended_app(p.path, held, p.held_since_ns, sample_now, 0)) {
+        susp_apps[nsusp].pid = p.pid;
+        susp_apps[nsusp].host = p.host_pid;
+        susp_apps[nsusp].tier = 0;
+        susp_apps[nsusp].from_swap_policy = true;
+        susp_apps[nsusp].stamp_ns = p.held_since_ns;
+        snprintf(susp_apps[nsusp].path, sizeof susp_apps[nsusp].path, "%s", p.path);
+        ++nsusp;
+        continue;
+      }
+      // A running page's content and network processes may appear idle
+      // between callbacks. Respect active assertions until critical reclaim.
+      if (!held && pct >= levels.critical_pct && p.memstat.has_assertion() && is_webkit_helper(p.path))
+        continue;
+      int tier = shed_tier(p.path, pct, levels, p.dirty.busy(now));
+      bool from_swap_policy = false;
+      if (tier < 0 && sp.shed_idle_daemons &&
+          is_early_shed_idle_daemon(p.path, p.dirty, now, p.memstat)) {
+        tier = 1;
+        from_swap_policy = true;
+      }
+      if (tier >= 0) {
+        victims[n].pid = p.pid;
+        victims[n].host = p.host_pid;
+        victims[n].tier = tier;
+        victims[n].from_swap_policy = from_swap_policy;
+        victims[n].stamp_ns = 0;
+        snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
+        ++n;
+      }
+      if (iep.budget > 0) {
+        if (is_reapable_idle_exit(p.path, p.dirty, p.memstat, now, iep.min_idle_ns, !is_mac)) {
+          idle_cands[nidle].pid = p.pid;
+          idle_cands[nidle].host = p.host_pid;
+          idle_cands[nidle].tier = 0;
+          idle_cands[nidle].from_swap_policy = false;
+          idle_cands[nidle].stamp_ns = std::max(p.dirty.clean_at_ns, p.memstat.idle_since_ns);
+          snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
+          ++nidle;
+        } else if (!is_mac &&
+                   is_reapable_idle_managed_appex(p.path, p.dirty, p.memstat, held,
+                                                  p.held_since_ns, now, iep.min_idle_ns)) {
+          idle_cands[nidle].pid = p.pid;
+          idle_cands[nidle].host = p.host_pid;
+          idle_cands[nidle].tier = 1;
+          idle_cands[nidle].from_swap_policy = false;
+          int64_t stamp = std::max(p.held_since_ns, p.memstat.idle_since_ns);
+          if (p.dirty.flags & DirtyState::kTracked) stamp = std::max(stamp, p.dirty.clean_at_ns);
+          idle_cands[nidle].stamp_ns = stamp;
+          snprintf(idle_cands[nidle].path, sizeof idle_cands[nidle].path, "%s", p.path);
+          ++nidle;
+        }
+      }
     }
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension, PosterBoard the poster on screen): ShedHistory says how soon the same
   // path may go again. Recorded only after a successful kill.
+  // Keep kills under the swap/background policy strictly bounded by sp.swap_budget,
+  // independent of orig_budget reserved for candidates eligible under the original policy.
   static ShedHistory history;
   const bool severe = pct < levels.severe_pct;
-  int killed = 0;
-  for (int tier = 0; tier <= 2 && killed < budget; ++tier) {
-    for (int i = 0; i < n && killed < budget; ++i) {
+  int orig_killed = 0;
+  int swap_killed = 0;
+  int32_t killed_pids[64];
+  int nkilled_pids = 0;
+  auto record_killed = [&](int32_t pid) {
+    if (nkilled_pids < 64) killed_pids[nkilled_pids++] = pid;
+  };
+  auto was_killed = [&](int32_t pid) {
+    for (int j = 0; j < nkilled_pids; ++j)
+      if (killed_pids[j] == pid) return true;
+    return false;
+  };
+
+  // 1a. Shed excess stale suspended helper .apps (WidgetRenderer_*, *ViewService, *UIService,
+  // StickerPickerService, *Angel, etc.) independently so they never consume user-app LRU slots.
+  auto shed_suspended_lru = [&](Victim* list, int count, int keep, bool helper) {
+    if (keep < 0 || count <= keep) return;
+    std::sort(list, list + count, [](const Victim& a, const Victim& b) {
+      return a.stamp_ns < b.stamp_ns;
+    });
+    const int excess = count - keep;
+    for (int i = 0; i < excess && swap_killed < sp.swap_budget; ++i) {
+      if (now < list[i].stamp_ns || (now - list[i].stamp_ns) < sp.min_suspended_ns) {
+        break;  // sorted oldest-first: remaining candidates are even younger
+      }
+      if (!history.may_shed(list[i].path, now, severe)) continue;
+      if (!shed_picked_suspended_app(list[i].pid, list[i].host, list[i].stamp_ns, now,
+                                     sp.min_suspended_ns, helper)) {
+        continue;
+      }
+      ++swap_killed;
+      record_killed(list[i].pid);
+      history.shed(list[i].path, now);
+      logf("ikernel: jetsam: pid %d (%s, host %d) shed suspended %sapp at memory level %d "
+           "(available %ld of %ld kB, swap %ld of %ld kB)",
+           list[i].pid, list[i].path, list[i].host, helper ? "helper " : "", memorystatus_level(),
+           avail_kb, total_kb, swap_total_kb > swap_free_kb ? swap_total_kb - swap_free_kb : 0L,
+           swap_total_kb);
+    }
+  };
+  shed_suspended_lru(susp_helpers, nhelpers, sp.keep_suspended_helpers, /*helper=*/true);
+  // 1b. Shed excess stale suspended user apps (LRU: oldest suspended first), always sparing the
+  // `keep_suspended_apps` most recently suspended user apps for instant warm resume with snapshots.
+  shed_suspended_lru(susp_apps, nsusp, sp.keep_suspended_apps, /*helper=*/false);
+
+  // 2. Shed extensions and idle daemons by tier.
+  int swap_tier0_killed = 0;
+  for (int tier = 0; tier <= 2 && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++tier) {
+    for (int i = 0; i < n && (orig_killed < orig_budget || swap_killed < sp.swap_budget); ++i) {
       if (victims[i].tier != tier) continue;
+      bool charge_swap = false;
+      if (victims[i].from_swap_policy) {
+        if (swap_killed >= sp.swap_budget) continue;
+        charge_swap = true;
+      } else if (tier == 0) {
+        if (orig_killed < orig_budget) {
+          charge_swap = false;
+        } else if (swap_tier0_killed < swap_tier0_cap && swap_killed < sp.swap_budget) {
+          charge_swap = true;
+        } else {
+          continue;
+        }
+      } else {
+        if (orig_killed >= orig_budget) continue;
+      }
       if (!history.may_shed(victims[i].path, now, severe)) continue;
-      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now)) continue;
-      ++killed;
+      if (!shed_picked(victims[i].pid, victims[i].host, tier, pct, levels, now,
+                       victims[i].from_swap_policy && sp.shed_idle_daemons)) {
+        continue;
+      }
+      if (charge_swap) {
+        ++swap_killed;
+        if (tier == 0) ++swap_tier0_killed;
+      } else {
+        ++orig_killed;
+      }
+      record_killed(victims[i].pid);
       history.shed(victims[i].path, now);
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)%s",
            victims[i].pid, victims[i].path, victims[i].host, memorystatus_level(), avail_kb, total_kb,
            tier == 2 ? ", at work" : "");
+    }
+  }
+
+  // 3. Proactive XNU-style idle-exit for clean kIdleExit processes (longest-idle first),
+  // strictly capped by iep.budget and protected by IdleExitHistory so daemons respawned
+  // quickly by live clients are pinned out and never churned in a loop.
+  static IdleExitHistory idle_history;
+  if (iep.budget > 0 && nidle > 0) {
+    std::sort(idle_cands, idle_cands + nidle, [](const Victim& a, const Victim& b) {
+      return a.stamp_ns < b.stamp_ns;
+    });
+    int idle_killed = 0;
+    for (int i = 0; i < nidle && idle_killed < iep.budget; ++i) {
+      if (was_killed(idle_cands[i].pid)) continue;
+      if (!history.may_shed(idle_cands[i].path, now, /*severe=*/false)) continue;
+      if (!idle_history.may_reap(idle_cands[i].path, idle_cands[i].stamp_ns)) continue;
+      if (!reap_picked_idle_exit(idle_cands[i].pid, idle_cands[i].host, now, iep.min_idle_ns,
+                                 !is_mac)) {
+        continue;
+      }
+      ++idle_killed;
+      idle_history.reaped(idle_cands[i].path, now);
+      history.shed(idle_cands[i].path, now);
+      logf("ikernel: jetsam: pid %d (%s, host %d) idle-exit after %lld s %s",
+           idle_cands[i].pid, idle_cands[i].path, idle_cands[i].host,
+           static_cast<long long>((now - idle_cands[i].stamp_ns) / 1000000000LL),
+           idle_cands[i].tier ? "suspended" : "clean");
     }
   }
 }
@@ -2158,20 +2740,34 @@ int copy_spawn_file_actions(uint64_t fa, uint64_t fa_size, std::vector<uint8_t>*
 
 }  // namespace
 
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type) {
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type,
+                    uint16_t* jetsam_flags, int32_t* jetsam_priority) {
   constexpr uint64_t kMinAttr = 16;
   proc_type = 0;
+  if (jetsam_flags) *jetsam_flags = 0;
+  if (jetsam_priority) *jetsam_priority = 0;
   if (attr_size == 0) return 0;
   if (attr_size < kMinAttr) return d::EINVAL_;
-  // XNU bsd/sys/spawn_internal.h: psa_apptype follows psa_binprefs and psa_pcontrol.
+  // XNU bsd/sys/spawn_internal.h (_posix_spawnattr):
+  //   +36 psa_apptype (4), +64 psa_jetsam_flags (2), +68 psa_priority (4).
   constexpr size_t kAppType = 36;
-  uint8_t buf[kAppType + sizeof(proc_type)];
-  const bool has_type = attr_size >= sizeof buf;
-  if (!attr || !trap::copy_in(buf, attr, has_type ? sizeof buf : kMinAttr)) return d::EFAULT_;
+  constexpr size_t kJetsamFlags = 64;
+  constexpr size_t kJetsamPriority = 68;
+  constexpr size_t kWithType = kAppType + sizeof(proc_type);
+  constexpr size_t kWithJetsam = kJetsamPriority + sizeof(int32_t);
+  uint8_t buf[kWithJetsam];
+  const bool has_jetsam = attr_size >= kWithJetsam;
+  const bool has_type = attr_size >= kWithType;
+  const size_t want = has_jetsam ? kWithJetsam : (has_type ? kWithType : kMinAttr);
+  if (!attr || !trap::copy_in(buf, attr, want)) return d::EFAULT_;
   memcpy(out, buf, kMinAttr);
   if (has_type) {
     memcpy(&proc_type, buf + kAppType, sizeof proc_type);
     proc_type &= 0x0f00;  // POSIX_SPAWN_PROC_TYPE_MASK
+  }
+  if (has_jetsam) {
+    if (jetsam_flags) memcpy(jetsam_flags, buf + kJetsamFlags, sizeof(uint16_t));
+    if (jetsam_priority) memcpy(jetsam_priority, buf + kJetsamPriority, sizeof(int32_t));
   }
   return 0;
 }
@@ -2535,6 +3131,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
   uint32_t spawn_proc_type = 0;
+  uint16_t spawn_jetsam_flags = 0;
+  int32_t spawn_jetsam_priority = 0;
   if (a[2]) {
     if (!trap::copy_in(desc, a[2], sizeof desc)) return trap::Sys::fail(d::EFAULT_);
     const uint64_t attr_size = desc[0];
@@ -2543,7 +3141,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     fa = desc[3];
     pa = desc[5];
     uint8_t attr_buf[16] = {};
-    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type)) return trap::Sys::fail(e);
+    if (int e = read_spawn_attr(attr, attr_size, attr_buf, spawn_proc_type, &spawn_jetsam_flags,
+                                &spawn_jetsam_priority))
+      return trap::Sys::fail(e);
     if (attr_size != 0) {
       // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
       memcpy(&flags, attr_buf, 2);
@@ -2764,6 +3364,14 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       snprintf(self().container, sizeof self().container, "%s", spawn_container);
       self().has_container.store(true, std::memory_order_release);
     }
+    if (spawn_jetsam_flags || spawn_proc_type == 0x0700) {
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      shm::Hold h(g->lock);
+      self().memstat.apply_spawn(spawn_jetsam_flags, spawn_jetsam_priority, spawn_proc_type,
+                                 self().dirty, now_ns);
+    }
   } else {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
@@ -2808,6 +3416,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
     p.suspended_spawn = (flags & 0x80) != 0;
     p.spawn_pending = p.suspended_spawn || want_setpgroup;
+    const int64_t spawn_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+    p.memstat.apply_spawn(spawn_jetsam_flags, spawn_jetsam_priority, spawn_proc_type, p.dirty,
+                          spawn_now_ns);
     snprintf(p.path, sizeof p.path, "%s", spawn_path);
     set_comm(p, spawn_path);
   }
@@ -4446,10 +5059,12 @@ trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
     case DirtyState::kTrack:
       if (p != &self() && p->ppid != self().pid && cred().euid != 0) return trap::Sys::fail(d::EPERM_);
       error = p->dirty.track(arg, now);
+      if (error == 0) p->memstat.on_dirty_transition(p->dirty, now);
       break;
     case DirtyState::kSet:
       if (!may_signal_locked(*p, cred(), 9 /* SIGKILL */)) return trap::Sys::fail(d::EPERM_);
       error = p->dirty.set(p == &self(), arg != 0, now);
+      if (error == 0) p->memstat.on_dirty_transition(p->dirty, now);
       break;
     case DirtyState::kGet:
       return trap::Sys::ok(p->dirty.get());
@@ -4461,6 +5076,263 @@ trap::Sys dirty_control(int32_t pid, int flavor, uint32_t arg) {
       break;  // XNU answers a flavor it does not know with success
   }
   return error ? trap::Sys::fail(error) : trap::Sys::ok();
+}
+
+bool MemoryStatus::normalize_priority(int32_t in, int32_t& out) {
+  if (in == kPrioDefaultAlias) {
+    out = kPrioDefault;
+    return true;
+  }
+  if (in == kPrioIdleHead) {
+    out = kPrioIdle;
+    return true;
+  }
+  if (in > kPrioIdle && in <= kPrioAgingBand2) {
+    out = kPrioIdle;
+    return true;
+  }
+  if (in < 0 || in > kPrioMax) return false;
+  out = in;
+  return true;
+}
+
+void MemoryStatus::apply_effective(int32_t target, const DirtyState& dirty, int64_t now_ns,
+                                   bool allow_elevated) {
+  // XNU overrides JETSAM_PRIORITY_IDLE to BACKGROUND when a process is neither a clean
+  // idle-exit daemon nor a managed process without assertions (kern_memorystatus.c).
+  const bool clean_idle_exit = (dirty.flags & DirtyState::kTracked) &&
+                               (dirty.flags & DirtyState::kIdleExit) && !dirty.dirty();
+  if (target == kPrioIdle && !clean_idle_exit && !(managed() && !has_assertion())) {
+    target = kPrioBackground;
+  }
+  if (allow_elevated && elevated_inactive() && target <= kPrioElevatedInactive) {
+    target = kPrioElevatedInactive;
+  }
+  const bool was_init = (state & kEffectiveInit) != 0;
+  const int32_t prev = was_init ? effective_priority : kPrioDefault;
+  state |= kEffectiveInit;
+  effective_priority = target;
+  if (target == kPrioIdle && (!was_init || prev != kPrioIdle)) {
+    idle_since_ns = now_ns;
+  }
+}
+
+int MemoryStatus::set_priority(int32_t priority, uint64_t data, bool is_assertion,
+                               const DirtyState& dirty, int64_t now_ns, bool is_effective) {
+  int32_t norm = 0;
+  if (!normalize_priority(priority, norm)) return d::EINVAL_;
+  if (is_effective && (state & kPriorityUpdated)) return d::EALREADY_;
+  const bool no_aging =
+      (priority == kPrioIdleHead) || (priority > kPrioIdle && priority <= kPrioAgingBand2);
+  state |= kPriorityUpdated;
+  user_data = data;
+  const bool tracked_active = (dirty.flags & DirtyState::kTracked) &&
+                              (dirty.dirty() || !(dirty.flags & DirtyState::kIdleExit));
+  int32_t target = norm;
+  if (is_assertion) {
+    if (norm != kPrioIdle) {
+      state |= kPriorityAssertion;
+      assertion_priority = norm;
+    } else {
+      state &= ~kPriorityAssertion;
+      assertion_priority = kPrioIdle;
+    }
+    if (tracked_active) {
+      target = std::max(assertion_priority, effective_requested_priority());
+    }
+  } else {
+    requested_priority = norm;
+    if (has_assertion()) target = std::max(target, assertion_priority);
+  }
+  apply_effective(target, dirty, now_ns, /*allow_elevated=*/!no_aging);
+  return 0;
+}
+
+void MemoryStatus::on_dirty_transition(const DirtyState& dirty, int64_t now_ns) {
+  int32_t target = ((dirty.flags & DirtyState::kTracked) &&
+                    (dirty.flags & DirtyState::kIdleExit) && !dirty.dirty())
+                       ? kPrioIdle
+                       : effective_requested_priority();
+  if (has_assertion()) target = std::max(target, assertion_priority);
+  apply_effective(target, dirty, now_ns, /*allow_elevated=*/true);
+}
+
+void MemoryStatus::set_managed(bool on) {
+  if (on) state |= kManaged;
+  else state &= ~kManaged;
+}
+
+void MemoryStatus::set_elevated_inactive(bool on, bool effective_now, const DirtyState& dirty,
+                                         int64_t now_ns) {
+  if (on == elevated_inactive()) return;
+  const bool eff_idle = !(state & kEffectiveInit) && (dirty.flags & DirtyState::kTracked) &&
+                        (dirty.flags & DirtyState::kIdleExit) && !dirty.dirty();
+  const int32_t cur = eff_idle ? kPrioIdle : current_effective_priority();
+  if (on) {
+    state |= kElevatedInactive;
+    if (effective_now && cur < kPrioElevatedInactive) {
+      apply_effective(kPrioElevatedInactive, dirty, now_ns, /*allow_elevated=*/true);
+    }
+  } else {
+    state &= ~kElevatedInactive;
+    if (effective_now && cur == kPrioElevatedInactive) {
+      const int32_t target = has_assertion() ? assertion_priority : kPrioIdle;
+      apply_effective(target, dirty, now_ns, /*allow_elevated=*/false);
+    }
+  }
+}
+
+void MemoryStatus::apply_spawn(uint16_t jetsam_flags, int32_t priority, uint32_t proc_type,
+                               const DirtyState& dirty, int64_t now_ns) {
+  // POSIX_SPAWN_PROC_TYPE_DRIVER (0x0700) overrides jetsam priority to DRIVER_APPLE (150).
+  if (proc_type == 0x0700) priority = kPrioDriverApple;
+  if (jetsam_flags & kSpawnJetsamSet) {
+    (void)set_priority(priority, 0, /*is_assertion=*/false, dirty, now_ns,
+                       (jetsam_flags & kSpawnJetsamUseEffective) != 0);
+  }
+  switch (jetsam_flags & kSpawnRelaunchMask) {
+    case kSpawnRelaunchLow: relaunch_flags = kRelaunchLow; break;
+    case kSpawnRelaunchMed: relaunch_flags = kRelaunchMed; break;
+    case kSpawnRelaunchHigh: relaunch_flags = kRelaunchHigh; break;
+    default: break;
+  }
+}
+
+trap::Sys memorystatus_control(uint32_t cmd, int32_t pid, uint32_t flags, uint64_t buffer,
+                               uint64_t buffersize) {
+  auto may_control = []() -> bool {
+    if (cred().euid == 0) return true;
+    char value[16] = {};
+    return trap::entitlement(self().path, "com.apple.private.memorystatus", value, sizeof value);
+  };
+  auto now_ns = []() -> int64_t {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  };
+  // XNU arm64 memorystatus_priority_properties_t (bsd/sys/kern_memorystatus.h).
+  struct PriorityProperties {
+    int32_t priority;
+    uint32_t pad;
+    uint64_t user_data;
+  };
+  static_assert(sizeof(PriorityProperties) == 16 && offsetof(PriorityProperties, user_data) == 8);
+  // XNU arm64 memorystatus_properties_entry_v1_t (bsd/sys/kern_memorystatus.h).
+  struct GroupEntryV1 {
+    int32_t version;
+    int32_t pid;
+    int32_t priority;
+    int32_t use_probability;
+    uint64_t user_data;
+    int32_t limit;
+    uint32_t state;
+    char proc_name[17];
+    char pad1[3];
+  };
+  static_assert(sizeof(GroupEntryV1) == 56 && offsetof(GroupEntryV1, user_data) == 16 &&
+                offsetof(GroupEntryV1, state) == 28);
+
+  auto lookup = [](int32_t target) -> Proc* {
+    Proc* p = target == self().pid ? &self() : by_pid(target);
+    return (p && !p->exited) ? p : nullptr;
+  };
+  switch (cmd) {
+    case MemoryStatus::kCmdGetPriorityList:
+    case MemoryStatus::kCmdGetJetsamSnapshot:
+      return trap::Sys::ok(0);
+
+    case MemoryStatus::kCmdSetPriorityProperties: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0 || !buffer || buffersize != sizeof(PriorityProperties))
+        return trap::Sys::fail(d::EINVAL_);
+      if (flags & ~MemoryStatus::kFlagSetPriorityAssertion)
+        return trap::Sys::fail(d::EINVAL_);
+      PriorityProperties props{};
+      if (!trap::copy_in(&props, buffer, sizeof props)) return trap::Sys::fail(d::EFAULT_);
+      const int64_t now = now_ns();
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      if (p->pid == 1) return trap::Sys::fail(d::EPERM_);
+      const bool is_assertion = (flags & MemoryStatus::kFlagSetPriorityAssertion) != 0;
+      if (is_assertion && !p->memstat.managed()) return trap::Sys::fail(d::EPERM_);
+      const int err =
+          p->memstat.set_priority(props.priority, props.user_data, is_assertion, p->dirty, now);
+      return err ? trap::Sys::fail(err) : trap::Sys::ok(0);
+    }
+
+    case MemoryStatus::kCmdElevatedInactiveEnable:
+    case MemoryStatus::kCmdElevatedInactiveDisable: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0) return trap::Sys::fail(d::EINVAL_);
+      const int64_t now = now_ns();
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      if (p->pid == 1) return trap::Sys::fail(d::EPERM_);
+      p->memstat.set_elevated_inactive(cmd == MemoryStatus::kCmdElevatedInactiveEnable,
+                                       flags != 0, p->dirty, now);
+      return trap::Sys::ok(0);
+    }
+
+    case MemoryStatus::kCmdSetProcessIsManaged: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0) return trap::Sys::fail(d::EINVAL_);
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      p->memstat.set_managed(flags != 0);
+      return trap::Sys::ok(0);
+    }
+
+    case MemoryStatus::kCmdGetProcessIsManaged: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      if (pid == 0) return trap::Sys::fail(d::EINVAL_);
+      shm::Hold h(g->lock);
+      Proc* p = lookup(pid);
+      if (!p) return trap::Sys::fail(d::ESRCH_);
+      return trap::Sys::ok(p->memstat.managed() ? 1 : 0);
+    }
+
+    case MemoryStatus::kCmdGrpSetProperties: {
+      if (!may_control()) return trap::Sys::fail(d::EPERM_);
+      // Match XNU: test the priority bitmask and give it precedence when combined with other bits.
+      if (!(flags & MemoryStatus::kFlagGrpSetPriority)) {
+        ILOG(kTrap, "  memorystatus_control grp flags %#x size %llu", flags,
+             static_cast<unsigned long long>(buffersize));
+        return trap::Sys::ok(0);
+      }
+      constexpr uint64_t kMaxBuf = 65536;
+      if (!buffer || buffersize == 0 || buffersize > kMaxBuf ||
+          (buffersize % sizeof(GroupEntryV1)) != 0) {
+        return trap::Sys::fail(d::EINVAL_);
+      }
+      const size_t count = static_cast<size_t>(buffersize / sizeof(GroupEntryV1));
+      std::vector<GroupEntryV1> entries(count);
+      if (!trap::copy_in(entries.data(), buffer, static_cast<size_t>(buffersize)))
+        return trap::Sys::fail(d::EFAULT_);
+      if (entries[0].version != 1) return trap::Sys::fail(d::EINVAL_);
+      for (const auto& e : entries) {
+        int32_t norm = 0;
+        if (!MemoryStatus::normalize_priority(e.priority, norm))
+          return trap::Sys::fail(d::EINVAL_);
+      }
+      const int64_t now = now_ns();
+      shm::Hold h(g->lock);
+      for (const auto& e : entries) {
+        if (e.pid <= 1) continue;
+        Proc* p = by_pid(e.pid);
+        if (!p || p->exited) continue;
+        (void)p->memstat.set_priority(e.priority, e.user_data, /*is_assertion=*/false, p->dirty,
+                                      now);
+      }
+      return trap::Sys::ok(0);
+    }
+
+    default:
+      ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, pid);
+      return trap::Sys::ok(0);
+  }
 }
 
 bool task_role_of_pid(int32_t pid, int32_t* role) {
@@ -4508,10 +5380,15 @@ trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
     if (!may_access_role(*p)) return trap::Sys::fail(d::EPERM_);
     if (suspend) {
       if (p->hold.held) return trap::Sys::fail(d::EPERM_);
+      const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      p->held_since_ns = now_ns > 0 ? now_ns : 1;
       __atomic_store_n(&p->hold.held, 1, __ATOMIC_RELEASE);
       return trap::Sys::ok();
     }
     if (p->hold.held) {
+      p->held_since_ns = 0;
       __atomic_store_n(&p->hold.held, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->hold.seq);
       return trap::Sys::ok();

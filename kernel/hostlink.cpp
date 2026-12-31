@@ -2,6 +2,8 @@
 
 #include "signals.h"
 #include "hostlink.h"
+#include "video_aperture.h"
+#include "proc.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -36,6 +38,7 @@
 #include "battery.h"
 #include "cellular.h"
 #include "identity.h"
+#include "scaler.h"
 #include "sensors.h"
 #include "log.h"
 #include "panel_reader.h"
@@ -178,7 +181,16 @@ struct PanelClient {
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
   bool wants_cursor = false;  // opted into 'IDCB'/'IDCP' via 'IDCU' (under g_lock)
   bool wants_color = false;  // opted into 'IDCX' via 'IDCO' (under g_lock)
+  bool counted_visible = false;
 };
+// Count only display clients. Short-lived control connections do not bring
+// the guest to the foreground. Like the opt-in flags this is under g_lock.
+unsigned g_visible_clients = 0;
+void panel_opt_in(PanelClient* client, bool enabled) {
+  if (!enabled || client->counted_visible) return;
+  client->counted_visible = true;
+  if (g_visible_clients++ == 0) proc::set_panel_visible(true);
+}
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
 
@@ -358,12 +370,14 @@ void* touch_main(void* arg) {
     } else if (magic == kCursorOptInMagic) {
       pthread_mutex_lock(&g_lock);
       client->wants_cursor = w[0] != 0;
+      panel_opt_in(client, client->wants_cursor);
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
     } else if (magic == kColorOptInMagic) {
       pthread_mutex_lock(&g_lock);
       client->wants_color = w[0] != 0;
+      panel_opt_in(client, client->wants_color);
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
       continue;
@@ -402,6 +416,72 @@ uint64_t now_us() {
 }
 
 uint64_t now_ms() { return now_us() / 1000ULL; }
+
+// Software scanout has no hardware video plane. Composite a live
+// decoder surface only in a bounded, otherwise empty inline video aperture.
+// Work on the panel copy, leaving the browser layer and source planes intact.
+bool inline_video(uint64_t frame, uint8_t* dst, uint32_t w, uint32_t h, bool photos, int32_t reader) {
+  if (!frame || w < 128 || h < w || h > 8192) return false;
+  if (photos && !proc::active_application("/Photos.app/Photos")) return false;
+  if (reader && !proc::foreground_application(reader)) return false;
+  using video::black;
+  const uint32_t id = uint32_t(frame);
+  iosurface::Props src;
+  void* base;
+  if (!iosurface::hold(id, &src, &base)) return false;
+  struct Unhold { uint32_t id; ~Unhold() { iosurface::unhold(id); } } unhold{id};
+  uint32_t top = 0, rows = 0;
+  const bool is_yt = !photos && !reader && proc::active_application("/YouTube.app/YouTube");
+  if (photos) {
+    // The portrait player fills the screen between the top and bottom
+    // controls. Never draw over the grid, a thumbnail or an existing picture.
+    unsigned dark = 0;
+    for (unsigned j = 0; j < 20; ++j)
+      for (unsigned i = 0; i < 24; ++i)
+        dark += black(dst + 4 * (((40 + 6*j) * h / 200) * w + (2*i+1)*w/48));
+    if (dark < 432) return false;
+    rows = h;
+  } else {
+    const auto box = video::aperture(dst, w, h, src.width, src.height, is_yt || reader);
+    top = box.top;
+    rows = box.rows;
+  }
+  static std::atomic<unsigned> trace;
+  unsigned n = ++trace;
+  if (n < 4 || n % 180 == 0)
+    logf("panel: video %ux%u fmt=%#x pl=%u id=%u aperture y=%u h=%u on %ux%u yt=%d ph=%d",
+         unsigned(src.width), unsigned(src.height), src.pixel_format, src.plane_count, id,
+         top, rows, w, h, is_yt, photos);
+  if (!rows || !src.plane_count || !scaler::knows(src)) return false;
+  // Camera stores portrait clips as landscape samples with a clockwise turn.
+  const bool turn = photos && src.width > src.height;
+  const auto sw = turn ? src.height : src.width, sh = turn ? src.width : src.height;
+  if (!sw || !sh) return false;
+  uint32_t dw = w, dh = uint32_t((w * sh + sw / 2) / sw);
+  if (dh > rows) {
+    dh = rows;
+    dw = uint32_t((rows * sw + sh / 2) / sh);
+  }
+  if (!dw || !dh || dw > w || dh > rows) return false;
+  iosurface::Props rgb{};
+  rgb.width = dw; rgb.height = dh; rgb.bytes_per_element = 4;
+  rgb.element_width = rgb.element_height = 1;
+  rgb.pixel_format = 0x52474241; // RGBA
+  rgb.bytes_per_row = 4 * dw;
+  rgb.alloc_size = rgb.bytes_per_row * dh;
+  thread_local std::vector<uint8_t> image;
+  image.resize(rgb.alloc_size);
+  scaler::copy(src, static_cast<const uint8_t*>(base), {0,0,float(src.width),float(src.height)},
+               rgb, image.data(), {0,0,dw,dh}, turn ? scaler::kTurn : 0);
+  if (reader && !proc::foreground_application(reader)) return false;
+  for (uint32_t y = 0; y < dh; ++y) {
+    auto* row = dst + 4 * ((top + (rows - dh)/2 + y) * w + (w - dw)/2);
+    const auto* from = image.data() + y * rgb.bytes_per_row;
+    for (uint32_t x = 0; x < dw; ++x)
+      if (black(row + 4*x)) memcpy(row + 4*x, from + 4*x, 4);
+  }
+  return true;
+}
 
 // Reads the picture into `out` as RGBA. Returns a hash of it, or 0 if there is none.
 uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
@@ -498,7 +578,10 @@ void* serve_client(void* arg) {
     return nullptr;
   }
   std::vector<uint8_t> out;
-  uint64_t sent_hash = 0;
+  uint64_t sent_hash = 0, seen_frame = 0;
+  bool seen_photos = false;
+  int32_t seen_reader = 0;
+  const bool video_link = identity::phone();
   ScanPacer pacer;
   int sent_power = -1;
   uint32_t sent_brightness = 0;
@@ -541,11 +624,20 @@ void* serve_client(void* arg) {
       if (gone || power_changed || client.sample_clock || sensor || cursor_img || cursor_pos_changed ||
           color_changed || changed_pad() != kGamepads || changed_led() != kKeyboards) break;
 
-      if (g_changes == seen) {
-        pthread_cond_wait(&g_cond, &g_lock);
+      bool photos = false;
+      int32_t reader = 0;
+      uint64_t video = video_link ? iosurface::web_frame(now_ms(), photos, reader) : 0;
+      if (g_changes == seen && video == seen_frame) {
+        if (video_link) {
+          timespec ts;
+          clock_gettime(CLOCK_REALTIME, &ts);
+          ts.tv_nsec += video ? 16666667 : 200000000;
+          if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+          pthread_cond_timedwait(&g_cond, &g_lock, &ts);
+        } else pthread_cond_wait(&g_cond, &g_lock);
         continue;
       }
-      if (!client.host_shown && g_changes - seen == g_host_changes - seen_host) {
+      if (video == seen_frame && !client.host_shown && g_changes - seen == g_host_changes - seen_host) {
         seen = g_changes;
         seen_host = g_host_changes;
         continue;
@@ -563,6 +655,9 @@ void* serve_client(void* arg) {
         continue;
       }
       scan_cap_fps = cap_fps;
+      seen_frame = video;
+      seen_photos = photos;
+      seen_reader = reader;
       seen = g_changes;
       seen_host = g_host_changes;
       break;
@@ -659,6 +754,7 @@ void* serve_client(void* arg) {
     pacer.note_scan(now_us(), scan_cap_fps);
     uint32_t w = 0, h = 0;
     uint64_t hash = scan(&out, &w, &h);
+    if (hash && seen_frame && inline_video(seen_frame, out.data(), w, h, seen_photos, seen_reader)) hash ^= seen_frame;
     if (!hash || hash == sent_hash) continue;  // nothing to show, or the same picture again
     sent_hash = hash;
     hdr[0] = kFrameMagic;
@@ -669,6 +765,9 @@ void* serve_client(void* arg) {
   }
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  pthread_mutex_lock(&g_lock);
+  if (client.counted_visible && --g_visible_clients == 0) proc::set_panel_visible(false);
+  pthread_mutex_unlock(&g_lock);
   close(fd);
   return nullptr;
 }

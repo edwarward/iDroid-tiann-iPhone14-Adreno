@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -48,6 +49,9 @@ final class Gpu {
 
     private Gpu() { }
 
+    // Both sides of the phone link must use the same 360 x 780 pt layout.
+    static final PhoneDisplay PHONE_DISPLAY = new PhoneDisplay(360, 2);
+
     // The host and its Vulkan library need pthread_cond_clockwait and memfd_create.
     static boolean supportsHost() {
         return Build.VERSION.SDK_INT >= 30;
@@ -86,6 +90,7 @@ final class Gpu {
         }
 
         static DriverMode current(Context c) {
+            if (Device.current(c) == Device.PHONE) return SYSTEM;
             String saved = WatchSettings.string(c, PREF, AUTO.name());
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
@@ -161,7 +166,10 @@ final class Gpu {
         }
 
         DriverPolicy(Device device, DriverMode driver, TurnipMode turnip, File home) {
-            this(device, driver, turnip, device != Device.MAC && new File(home, "gpu-apps-only").exists());
+            // Use the panel link for phone composition. Keep Metal available to
+            // applications and avoid presenting the tiled backboardd target.
+            this(device, driver, turnip, device == Device.PHONE ||
+                    (device != Device.MAC && new File(home, "gpu-apps-only").exists()));
         }
     }
 
@@ -249,6 +257,8 @@ final class Gpu {
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
+                } else if (device == Device.PHONE) {
+                    Collections.addAll(cmd, "--mode", PHONE_DISPLAY.mode());
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {
@@ -256,11 +266,14 @@ final class Gpu {
                     if (panel != null)
                         Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
                 }
+                // Keep in-place cached IOSurface sharing active for WebKit/PosterBoard/SpringBoard
+                // (docs/gpu/surface-cache-alignment.md), mapped with MAP_NORESERVE.
+                if (device == Device.PHONE) Collections.addAll(cmd, "--surface-ram", "256");
                 if (a.probe != Probe.SERVICES) Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so");
                 String socket = newSocket(false);
                 cmd.add(socket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, device, c);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, socket)) {
                     Probe probe = a.effectiveProbe(policy.device, policy.appsOnly, log, from);
@@ -283,7 +296,16 @@ final class Gpu {
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, socket, true, device == Device.PHONE && enableCamera);
                     List<String> o = options(c, home, socket, device, a, enableCamera);
-                    if (probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
+                    if (probe == Probe.APPS) {
+                        Collections.addAll(o, "--gpu-not", "backboardd");
+                        // Keep Home and its blurred App Library backdrop on the same
+                        // renderer as the window server. WebKit keeps accelerated layers.
+                        if (device == Device.PHONE) {
+                            // The Photos grid handed to the software compositor is blank
+                            // on the accelerated path. Limit the fallback to the UI process.
+                            Collections.addAll(o, "--gpu-not", "SpringBoard", "--gpu-not", "Photos");
+                        }
+                    }
                     return o;
                 }
                 if (p.isAlive()) timedOut = true;
@@ -379,7 +401,7 @@ final class Gpu {
                 String socket = newSocket(true);
                 Collections.addAll(cmd, "-v", socket);
                 long from = log.length();
-                Process p = launch(cmd, dir, log, a.small);
+                Process p = launch(cmd, dir, log, a.small, Device.current(c), c);
                 boolean up = listens(p, log, from, socket);
                 if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
@@ -721,7 +743,7 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small, Device device, Context c) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
         mesaCache.mkdirs();
         ProcessBuilder b = new ProcessBuilder(cmd)
@@ -733,6 +755,26 @@ final class Gpu {
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
+        b.environment().put("VK_PIPELINE_CACHE", new File(dir, ".cache/pipeline-cache.bin").getPath());
+        b.environment().put("MESA_GLSL_CACHE_DIR", new File(dir, ".cache/glsl").getPath());
+        new File(dir, ".cache/glsl").mkdirs();
+        // Bound idle Rust arenas and release dirty pages between video bursts.
+        if (device == Device.PHONE) {
+            // Keep the display ring and the ImageReader fallback on the same uncompressed layout.
+            b.environment().put("IDROID_LINEAR_DISPLAY", "1");
+            b.environment().put("_RJEM_MALLOC_CONF", "narenas:4,dirty_decay_ms:2000,muzzy_decay_ms:1000");
+            // The map contains only IOSurfaces. WebKit's separate Shared buffers need
+            // space for 16 MiB allocations after 256 MiB of live blocks. Allow up to
+            // 128 MiB extra in those blocks, based on physical RAM and boot headroom.
+            ActivityManager am = c.getSystemService(ActivityManager.class);
+            if (am != null && cmd.contains("--surface-ram")) {
+                ActivityManager.MemoryInfo mem = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mem);
+                int limitMiB = PanelMemory.sharedLimitMiB(mem.totalMem, mem.availMem, mem.threshold);
+                b.environment().put("IDROID_GPU_HOST_LIMIT_MIB", Integer.toString(limitMiB));
+                Log.i(TAG, "IOSurface map 256 MiB, Shared allocation limit " + limitMiB + " MiB");
+            }
+        }
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
@@ -818,37 +860,27 @@ final class Gpu {
     private static List<String> options(Context c, File home, String socket, Device device, Attempt a, boolean enableCamera) {
         List<String> o = serviceOptions(home, socket, false, enableCamera);
         addRenderingEnvironment(o, device, a);
-        // iOS draws as often as this screen refreshes, up to the rate the system allows.
-        // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
-        // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
-        // Sampled at boot, this fixes the guest's beat for the session: kernel/main.cpp
-        // takes it from --refresh into the guest's environment once, and nothing can
-        // change it short of a reboot. The boot rate ignores battery saver: capping it
-        // at 60 Hz under saver would latch the guest there for the whole session.
-        // PanelView caps only its own window and layer requests at 60 Hz while saver
-        // is on, and lets them back to the guest's rate when saver goes off. While
-        // saver is on the guest may pace above the 60 Hz panel until saver turns off.
-        // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
-        // paces its frames at the limit and PanelView asks the panel for its reported rate.
-        // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, device, a.small);
+        // ikernel takes --refresh once. A low idle mode at boot must not cap the whole
+        // session. The copied panel link itself is bounded by hostlink::kMaxFps.
         int limit = RefreshMode.current(c).hz;
-        if (limit > 0 && allowed > limit) allowed = limit;
+        if (device == Device.PHONE && a.probe == Probe.APPS && (limit == 0 || limit > 120)) limit = 120;
+        float allowed = allowedRate(c, device, a.small, limit);
         if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
         return o;
     }
 
-    /**
-     * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
-     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
-     * processor). The one source of the guest's --refresh, with allowedRate.
-     */
+    /** A ceiling for the next guest boot. Keep the old preference names. */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ144(R.string.settings_refresh_144, R.string.settings_refresh_144, 144),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120, 120),
+        HZ90(R.string.settings_refresh_90, R.string.settings_refresh_90, 90),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
         private static final String PREF = "refresh_mode";
+        // Older iPhone builds always used Auto, even with a saved setting from another guest.
+        private static final String PHONE_PREF = "phone-refresh-mode";
         /** The earlier "Limit to 60 Hz" switch: still read, so that a person who set it keeps it. */
         private static final String LEGACY_CAP_60 = "cap-60hz";
         final int label;
@@ -862,15 +894,38 @@ final class Gpu {
             this.hz = hz;
         }
 
+        static List<RefreshMode> supported(Context c) {
+            DisplayManager dm = c.getSystemService(DisplayManager.class);
+            Display d = dm == null ? null : dm.getDisplay(Display.DEFAULT_DISPLAY);
+            Display.Mode now = d == null ? null : d.getMode();
+            List<RefreshMode> result = new ArrayList<>();
+            boolean highRefresh = now != null && Device.current(c) == Device.PHONE && !cpuChosen(c);
+            for (RefreshMode choice : values()) {
+                if (choice.hz <= 60) {
+                    result.add(choice);
+                } else if (highRefresh) {
+                    for (Display.Mode m : d.getSupportedModes()) {
+                        if (sameSize(now, m) && Math.round(m.getRefreshRate()) == choice.hz) {
+                            result.add(choice);
+                            break;
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+
         static RefreshMode current(Context c) {
-            String saved = WatchSettings.string(c, PREF, null);
+            boolean phone = Device.current(c) == Device.PHONE;
+            String saved = WatchSettings.string(c, phone ? PHONE_PREF : PREF, phone ? AUTO.name() : null);
             if (saved == null) return WatchSettings.flag(c, LEGACY_CAP_60, false) ? HZ60 : AUTO;
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
 
         void save(Context c) {
-            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+            String key = Device.current(c) == Device.PHONE ? PHONE_PREF : PREF;
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(key, name()).apply();
         }
     }
 
@@ -881,7 +936,7 @@ final class Gpu {
     static int limitedRate(Context c) {
         int limit = RefreshMode.current(c).hz;
         if (limit <= 0) return 0;
-        float rate = Math.min(limit, allowedRate(c, false));
+        float rate = Math.min(limit, allowedRate(c, Device.current(c) == Device.PHONE));
         return rate >= 10 ? Math.round(rate) : 0;
     }
 
@@ -889,14 +944,18 @@ final class Gpu {
      * The rate the guest's or default display may refresh at: for macOS or tvOS with a
      * connected presentation display, uses that external display's active mode rate
      * (capped at 60 Hz under battery saver); otherwise uses DEFAULT_DISPLAY's highest
-     * mode at its current resolution at or under the peak the system allows (`saver`:
+     * mode at its current resolution within policy (`saver`:
      * capped at 60 Hz). 0 with no display.
      */
     static float allowedRate(Context c, boolean saver) {
-        return allowedRate(c, Device.current(c), saver);
+        return allowedRate(c, Device.current(c), saver, 0);
     }
 
-    private static float allowedRate(Context c, Device device, boolean saver) {
+    private static boolean sameSize(Display.Mode now, Display.Mode m) {
+        return m.getPhysicalWidth() == now.getPhysicalWidth() && m.getPhysicalHeight() == now.getPhysicalHeight();
+    }
+
+    private static float allowedRate(Context c, Device device, boolean saver, int limit) {
         Display d = device == Device.MAC || device == Device.TV ? ExternalDisplay.pickDisplay(c) : null;
         boolean external = d != null;
         if (d == null) {
@@ -907,16 +966,19 @@ final class Gpu {
         Display.Mode now = d.getMode();
         if (now == null) return 0;
         float active = now.getRefreshRate();
-        if (external) return saver ? Math.min(active, 60f) : active;
+        if (external) {
+            if (limit > 0) active = Math.min(active, limit);
+            return saver ? Math.min(active, 60f) : active;
+        }
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
+        if (device == Device.PHONE && limit == 0) limit = 144;
+        if (limit > 0) peak = peak > 0 ? Math.min(limit, peak) : limit;
         if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
         float allowed = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
         for (Display.Mode m : d.getSupportedModes())
-            if (m.getPhysicalWidth() == now.getPhysicalWidth()
-                    && m.getPhysicalHeight() == now.getPhysicalHeight()
-                    && (peak == 0 || m.getRefreshRate() <= peak + 1))
+            if (sameSize(now, m) && (peak == 0 || m.getRefreshRate() <= peak + 1))
                 allowed = Math.max(allowed, m.getRefreshRate());
         if (allowed == 0) allowed = peak == 0 ? active : Math.min(active, peak);
         return allowed;

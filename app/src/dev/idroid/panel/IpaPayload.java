@@ -97,7 +97,7 @@ final class IpaPayload {
         byte[] binary = {'b', 'p', 'l', 'i', 's', 't', '0', '0'};
         boolean binaryFormat = data.length > binary.length;
         for (int i = 0; binaryFormat && i < binary.length; i++) binaryFormat = data[i] == binary[i];
-        return binaryFormat ? binary(data) : xml(data);
+        return binaryFormat ? binary(data, null) : xml(data);
     }
 
     /** Only the strings of the top-level dictionary are wanted: the rest is skipped by reference. */
@@ -159,8 +159,17 @@ final class IpaPayload {
         return top.getTagName().equals("dict") ? top : null;
     }
 
+    /** Read a numeric guest preference with the same bounds checks as Info.plist.
+     * Keep numeric values out of the installer, which requires actual strings. */
+    static long binaryPreference(byte[] data, String key) {
+        if (data.length < 40 || !"bplist00".equals(new String(data, 0, 8, StandardCharsets.US_ASCII)))
+            return -1;
+        Map<String, String> values = binary(data, key);
+        return values != null && values.containsKey(key) ? Long.parseLong(values.get(key)) : -1;
+    }
+
     /** bplist00: an offset table in the trailer, then objects by reference. */
-    private static Map<String, String> binary(byte[] data) {
+    private static Map<String, String> binary(byte[] data, String integerKey) {
         int trailer = data.length - 32;
         if (trailer < 8) return null;
         int offsetSize = data[trailer + 6] & 0xff, refSize = data[trailer + 7] & 0xff;
@@ -191,6 +200,14 @@ final class IpaPayload {
             long valueAt = position(data, table, offsetSize, valueRef);
             if (valueAt < 0) return null;  // the table names no object for this value either
             int valueMarker = data[(int) valueAt] & 0xff, type = valueMarker & 0xf0;
+            if (integerKey != null) {
+                if (key.equals(integerKey) && type == 0x10 && valueMarker <= 0x13) {
+                    int size = 1 << (valueMarker & 15);
+                    if (valueAt + 1 + size > table) return null;
+                    out.put(key, Long.toString(unsigned(data, (int) valueAt + 1, size)));
+                }
+                continue;
+            }
             // A value that is a well-formed object of another type (a bool, a number, an array)
             // is a valid property list, and is not wanted here.
             if (type != 0x50 && type != 0x60) continue;

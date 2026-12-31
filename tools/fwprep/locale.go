@@ -36,6 +36,7 @@ type localeSettings struct {
 	BoldText     string `json:"boldtext,omitempty"`     // "yes", "no", "": not said
 	// Not Android's: "yes" while the boot draws on the CPU (Locales.java), "no" on the GPU.
 	ReduceTransparency string `json:"reducetransparency,omitempty"` // "yes", "no", "": not said
+	DisableSolarium    string `json:"disablesolarium,omitempty"`    // SwiftUI materials with a software Home screen
 	// Keyboards for Android's languages (input modes such as de_DE), added to iOS's.
 	Keyboards []string `json:"keyboards,omitempty"`
 }
@@ -77,7 +78,7 @@ func (s localeSettings) valid() error {
 	if s.Dark == "auto" {
 		s.Dark = "" // checked with the rest without its third value
 	}
-	for _, v := range []string{s.Hour24, s.Dark, s.ReduceMotion, s.BoldText, s.ReduceTransparency} {
+	for _, v := range []string{s.Hour24, s.Dark, s.ReduceMotion, s.BoldText, s.ReduceTransparency, s.DisableSolarium} {
 		if v != "" && v != "yes" && v != "no" {
 			return fmt.Errorf("%q is not yes or no", v)
 		}
@@ -121,6 +122,11 @@ func applyLocale(root string, want localeSettings) error {
 	}
 	prefs := filepath.Join(v, "mobile/Library/Preferences")
 	globalPath := filepath.Join(prefs, ".GlobalPreferences.plist")
+	if want.DisableSolarium != "" && want.DisableSolarium != last.DisableSolarium &&
+		(want.DisableSolarium == "yes" || last.DisableSolarium == "yes") {
+		global["com.apple.SwiftUI.DisableSolarium"] = want.DisableSolarium == "yes"
+		next.DisableSolarium = want.DisableSolarium
+	}
 	keyboardsChanged := len(want.Keyboards) > 0 && strings.Join(want.Keyboards, ",") != strings.Join(last.Keyboards, ",")
 	if keyboardsChanged {
 		next.Keyboards = want.Keyboards
@@ -399,6 +405,7 @@ func localeCmd(args []string) error {
 	fl.StringVar(&s.ReduceMotion, "reducemotion", "", "yes or no: Reduce Motion; empty: leave it")
 	fl.StringVar(&s.BoldText, "boldtext", "", "yes or no: Bold Text; empty: leave it")
 	fl.StringVar(&s.ReduceTransparency, "reducetransparency", "", "yes or no: Reduce Transparency; empty: leave it")
+	fl.StringVar(&s.DisableSolarium, "disablesolarium", "", "yes or no: disable SwiftUI glass; empty: leave it")
 	kbs := fl.String("keyboards", "", "input modes to add to iOS's keyboards, e.g. en_US,de_DE")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {

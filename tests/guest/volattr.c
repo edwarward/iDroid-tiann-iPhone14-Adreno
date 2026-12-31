@@ -3,7 +3,9 @@
 // getattrlist of volume attributes: variable-length data (names) must come after every
 // fixed field, whatever mix is asked for (MobileInstallation asks for the mount point,
 // the UUID and the file system's type name).
+#include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -92,8 +94,28 @@ static int check_root_parent(const char* path) {
   return !ok;
 }
 
+// Download staging files may be removed while a file descriptor is still open.
+static int check_staging_space(void) {
+  char name[] = "/private/var/tmp/idroid-space-XXXXXX";
+  int fd = mkstemp(name);
+  if (fd < 0) return 1;
+  struct statfs before, after, missing;
+  int bad = statfs(name, &before) != 0;
+  if (unlink(name)) bad = 1;
+  if (!bad) {
+    bad = statfs(name, &missing) != -1 || errno != ENOENT ||
+          fstatfs(fd, &after) || !after.f_blocks || after.f_blocks != before.f_blocks ||
+          after.f_bsize != before.f_bsize || after.f_bavail > after.f_blocks;
+    if (!bad) printf("  Data capacity %llu bytes, available %llu bytes after unlink\n",
+                     (unsigned long long)after.f_blocks * after.f_bsize,
+                     (unsigned long long)after.f_bavail * after.f_bsize);
+  }
+  close(fd);
+  return bad;
+}
+
 int main(void) {
-  int bad = 0;
+  int bad = check_staging_space();
   bad += check_relpath("/", "/");
   bad += check_relpath("/System/Library", "/System/Library");
   bad += check("mi", ATTR_VOL_MOUNTPOINT | ATTR_VOL_UUID | ATTR_VOL_FSTYPENAME, 2);
