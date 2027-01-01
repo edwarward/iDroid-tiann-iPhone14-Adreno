@@ -1093,6 +1093,7 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
 }
 
 namespace {
+bool session_service(std::string_view path);
 constexpr size_t kShebangRead = 512;
 
 // Parses the first line of a script, split on spaces and tabs. A '#' or newline ends
@@ -1477,6 +1478,33 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
     log_program(base ? base + 1 : resolved);
     ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
+    // On non-root Android, the panel app, gpu-host, and all guest children share
+    // oom_score_adj=0, so lmkd can kill the panel app whole under direct-reclaim
+    // thrashing. Raise oom_score_adj (allowed unprivileged) for non-core guest
+    // processes only — never xpcproxy or core daemons, so core session processes
+    // stay pinned at 0.
+    if (!identity::mac() && !is_protected_daemon(resolved) && !session_service(resolved)) {
+      const std::string_view rp(resolved);
+      const char* adj = rp.find(".appex/") != std::string_view::npos ? "700\n"
+                        : rp.find(".app/") != std::string_view::npos ? "150\n"
+                        : "350\n";
+      int fd = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        int cur = 0;
+        if (int rfd = ::open("/proc/self/oom_score_adj", O_RDONLY | O_CLOEXEC); rfd >= 0) {
+          char buf[16]{};
+          ssize_t n = ::read(rfd, buf, sizeof buf - 1);
+          ::close(rfd);
+          if (n > 0) cur = atoi(buf);
+        }
+        const int target = atoi(adj);
+        if (cur >= 0 && cur < target) {
+          ssize_t wr = ::write(fd, adj, strlen(adj));
+          (void)wr;
+        }
+        ::close(fd);
+      }
+    }
   }
 
   trap::end_open_exec();
@@ -2426,12 +2454,13 @@ void shed_under_pressure() {
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = -1, swap_total_kb = 0, swap_free_kb = 0;
+  long total_kb = 0, avail_kb = -1, free_kb = -1, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;
   if (FILE* f = fopen("/proc/meminfo", "re")) {
     char line[128];
-    while (seen < 4 && fgets(line, sizeof line, f)) {
+    while (seen < 5 && fgets(line, sizeof line, f)) {
       if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) { ++seen; continue; }
+      if (sscanf(line, "MemFree: %ld", &free_kb) == 1) { ++seen; continue; }
       if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) { ++seen; continue; }
       if (sscanf(line, "SwapTotal: %ld", &swap_total_kb) == 1) { ++seen; continue; }
       if (sscanf(line, "SwapFree: %ld", &swap_free_kb) == 1) { ++seen; continue; }
@@ -2454,6 +2483,8 @@ void shed_under_pressure() {
   const bool is_mac = identity::mac();
 
   const long pct = pressure.level;
+  const long low_free_kb = std::min(total_kb / 64, 128L * 1024);
+  const bool low_free = !is_mac && total_kb > 0 && free_kb >= 0 && free_kb < low_free_kb;
   const int64_t hidden_since = g->panel_hidden_since_ns.load(std::memory_order_acquire);
   const int64_t hidden_for = (hidden_since > 0 && now > hidden_since) ? (now - hidden_since) : 0;
 
@@ -2473,15 +2504,30 @@ void shed_under_pressure() {
     for (const auto& p : g->procs) {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       ++live_procs;
-      if (pct >= levels.ondemand_pct && pct < 35 && is_early_shed_appex(p.path)) ++early_appex;
+      if ((low_free || pct >= levels.ondemand_pct) && pct < 60 && is_early_shed_appex(p.path)) ++early_appex;
     }
   }
   SwapPressurePolicy sp = past_boot_grace
                               ? swap_pressure_policy(total_kb, avail_kb, swap_total_kb, swap_free_kb,
                                                      hidden_for, is_mac, live_procs)
                               : SwapPressurePolicy{};
+  // Android lmkd can kill the whole panel app on direct-reclaim/thrashing (kill_reason=6)
+  // when MemFree collapses (<256 MB) even while MemAvailable is still ~45% and zRAM is mostly
+  // empty (e.g. launching a ~1 GB app or spawning dozens of boot daemons simultaneously).
+  // Shed on-demand extensions and stale suspended apps immediately before lmkd fires.
+  if (low_free) {
+    if (sp.keep_suspended_helpers < 0 || sp.keep_suspended_helpers > 0) sp.keep_suspended_helpers = 0;
+    if (sp.keep_suspended_apps < 0 || sp.keep_suspended_apps > 1) sp.keep_suspended_apps = 1;
+    sp.min_suspended_ns = std::min(sp.min_suspended_ns, int64_t{5000000000LL});
+    sp.shed_idle_daemons = true;
+    sp.elevated_pressure = true;
+    sp.early_appex_limit = std::min(sp.early_appex_limit ? sp.early_appex_limit : 6, 6);
+    sp.swap_budget = std::max(sp.swap_budget, 8);
+  }
   const IdleExitPolicy iep = idle_exit_policy(uptime_ns, hidden_for, live_procs, is_mac);
-  const int orig_budget = shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
+  const int orig_budget = std::max(
+      shed_budget(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex),
+      low_free ? 8 : 0);
   const int swap_tier0_cap =
       (sp.shed_idle_daemons && early_appex > sp.early_appex_limit)
           ? std::clamp(early_appex - sp.early_appex_limit - orig_budget, 0, sp.swap_budget)

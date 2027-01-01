@@ -59,5 +59,8 @@
     <string name="companion_pip_failed">无法使用画中画，请检查 Android 的 iDroid 画中画权限。</string>
     <string name="companion_alarms">同步 Apple Watch 新闹钟</string>
     <string name="companion_alarms_detail">重启两个系统后，打开两边的闹钟列表。连接期间同步新建单次闹钟的时间、开关和删除操作。响铃后一分钟内停止一边可同时停止两边。稍后提醒仅在本机生效，断开后两边仍可能响铃。</string>
-    <string name="nav_pin_detail">轻点图钉可隐藏系统栏与帧率，并将侧边手势交给 iOS。再次轻点可恢复。安卓的强制系统手势仍可用。</string>
+    <string name="nav_pin_detail">隐藏 Android 系统栏和帧率。按住图钉 2.5 秒切换。仅允许锁定任务的设备可限制系统导航。通过面板快捷键打开 iOS 通知中心和控制中心。</string>
+    <string name="nav_quick_guide">按住图钉 2.5 秒进入或退出专注模式。轻点锁固定当前方向或恢复自动旋转。手机按钮可在支持的应用中切换横竖屏。Android 10 及以上将截屏保存至 Pictures/iDroid。长按网格调整颜色、大小和不透明度，长按电源键查看更多选项。</string>
+    <string name="nav_quick_landscape">切换至横屏</string>
+    <string name="nav_quick_portrait">切换至竖屏</string>
 </resources>

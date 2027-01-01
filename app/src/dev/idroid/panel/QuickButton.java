@@ -222,7 +222,7 @@ final class QuickButton extends FrameLayout {
         // Keep the two preferences independent. Default to rows on a wide screen.
         layout = QuickStyle.layout(prefs, width > height);
         // Two columns, two rows, one row, one column. Fit after cutout and gesture insets.
-        columns = layout == 0 ? Math.min(2, count) : layout == 1 ? (count + 1) / 2 : layout == 2 ? count : 1;
+        columns = QuickPanel.columns(layout, count);
         rows = (count + columns - 1) / columns;
         size = Math.max(1, Math.min(dp(style.size), Math.min(
                 (width - getPaddingLeft() - getPaddingRight()) / columns,

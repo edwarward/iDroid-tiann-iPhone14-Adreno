@@ -564,6 +564,7 @@ final class MotionSensors implements SensorEventListener {
     private final Sensor gravity;
     private int displayOrientation = 1;  // UIDeviceOrientation synced to Android's display rotation (1..4)
     private int flatOrientation;         // 0=upright, 5=face up, 6=face down (from gravity Z)
+    private boolean holdOrientation;
     private int held;  // what was sent last; 0: none since it was turned on
     private boolean reportOrientation;
     private boolean pendingResync;  // resync requested before iOS enabled ORIENTATION
@@ -580,7 +581,7 @@ final class MotionSensors implements SensorEventListener {
     }
 
     private int effectiveOrientation() {
-        return flatOrientation != 0 ? flatOrientation : displayOrientation;
+        return !holdOrientation && flatOrientation != 0 ? flatOrientation : displayOrientation;
     }
 
     /** Seeds the kernel's cached host orientation (for copyEvent) without emitting a HID event. */
@@ -589,11 +590,11 @@ final class MotionSensors implements SensorEventListener {
     }
 
     /** Syncs iOS's UIDeviceOrientation directly with Android's display quarter-turns (0..3). */
-    void setDisplayQuarterTurns(int q) {
-        post(() -> setDisplayQuarterTurnsOnHandler(q));
+    void setDisplayQuarterTurns(int q, boolean fixed) {
+        post(() -> setDisplayQuarterTurnsOnHandler(q, fixed));
     }
 
-    private void setDisplayQuarterTurnsOnHandler(int q) {
+    private void setDisplayQuarterTurnsOnHandler(int q, boolean fixed) {
         int orient;
         switch (q & 3) {
             case 1:  orient = 3; break;  // LandscapeLeft (90 deg CCW)
@@ -603,7 +604,8 @@ final class MotionSensors implements SensorEventListener {
         }
         // A rotation reaches us again at layout. Replaying the old face-up/down
         // reading then can cancel the turn before iOS has laid out the app.
-        if (orient == displayOrientation) return;
+        if (orient == displayOrientation && fixed == holdOrientation) return;
+        holdOrientation = fixed;
         displayOrientation = orient;
         if (micros[ORIENTATION] != 0 && held != orient) {
             held = orient;

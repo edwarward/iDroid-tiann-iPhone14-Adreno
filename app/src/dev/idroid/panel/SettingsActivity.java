@@ -1679,7 +1679,7 @@ public final class SettingsActivity extends Activity {
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             row(g, getString(R.string.nav_layout), QuickLabel.STYLE_HINT.in(this),
                     v -> GuestQuickActions.chooseLayout(this, prefs));
-            ui.footer(g, QuickLabel.GUIDE.in(this));
+            ui.footer(g, getString(R.string.nav_quick_guide));
         }
         if (current == Device.PHONE && Device.WATCH.installed(this)) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -1739,7 +1739,7 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.RIGHT_EDGE_HOME, checked).apply();
                         button.post(this::render);
                     });
-            ui.switchRow(g, QuickLabel.VIP.in(this), QuickLabel.VIP_DETAIL.in(this),
+            ui.switchRow(g, QuickLabel.VIP.in(this), getString(R.string.nav_pin_detail),
                     prefs.getBoolean(MainActivity.GUEST_FULLSCREEN, false),
                     (button, checked) -> prefs.edit().putBoolean(MainActivity.GUEST_FULLSCREEN, checked).apply());
             if (Build.VERSION.SDK_INT < 37) {

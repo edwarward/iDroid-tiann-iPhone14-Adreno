@@ -11,7 +11,7 @@ LOG_MAESTRO="$LOG_DIR/idroid_maestro_${TS}.log"
 LOG_RAW="$LOG_DIR/idroid_raw_${TS}.log"
 LOG_FILTRADO="$LOG_DIR/idroid_sesion_${TS}.log"
 
-SERIAL="$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1; exit}')"
+SERIAL="${ANDROID_SERIAL:-$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{print $1; exit}')}"
 if [ -z "$SERIAL" ]; then
   echo "ERROR: No hay dispositivo Android conectado por adb."
   exit 1
@@ -21,6 +21,55 @@ touch "$LOG_RAW" "$LOG_FILTRADO"
 
 LOGCAT_PID=""
 CLEANED=0
+INTERRUPTED=0
+LIVE=0
+RUN_SESSION=""
+RUN_DIGEST=""
+LOG_FROM=1
+PROFILE_DONE=0
+CAPTURE=""
+PROFILE="lectura"
+if [[ $# == 4 && ${1:-} == --run && $2 =~ ^[0-9]+:[0-9]+$ && $3 =~ ^[0-9a-f]{64}$ && $4 =~ ^[0-9]+$ ]]; then
+  RUN_SESSION=$2
+  PROFILE="esperando Home"
+  RUN_DIGEST=$3
+  LOG_FROM=$4.000
+fi
+
+# Ask only for a complete Run with a live dashboard and this guest's Home signal.
+# Requires the exact 6-character confirmation "Yes..." (Enter/empty = No).
+offer_sync() {
+  [[ $INTERRUPTED == 1 && $LIVE == 1 && $PROFILE_DONE == 1 && -n "$RUN_SESSION" && -t 0 && -t 1 ]] || return 0
+  local session pid digest answer owner request remote head
+  session=$(adb -s "$SERIAL" shell run-as dev.idroid.panel stat -c '%i:%Z' files/panel.sock 2>/dev/null | tr -d '\r')
+  [[ "$session" == "$RUN_SESSION" ]] || return 0
+  pid=$(adb -s "$SERIAL" shell pidof -s dev.idroid.panel 2>/dev/null | tr -d '\r')
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  grep -aEq "I/iDroid *\\( *$pid\\): orientation sync event=home-ready " "$LOG_RAW" || return 0
+  digest=$(adb -s "$SERIAL" shell 'p=$(pm path dev.idroid.panel | sed -n "s/^package:\(.*\/base.apk\)$/\1/p"); [ -f "$p" ] && sha256sum "$p"' 2>/dev/null | awk 'NR==1{print $1}')
+  [[ "$digest" == "$RUN_DIGEST" ]] || return 0
+  [[ "$(git -C "$SCRIPT_DIR" branch --show-current)" == main ]] || return 0
+  remote=$(git -C "$SCRIPT_DIR" remote get-url --push --all edwarward 2>/dev/null) || return 0
+  [[ "$remote" =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)edwarward/iDroid-tiann-iPhone14-Adreno(\.git)?$ ]] || return 0
+  if [[ -n "${IDROID_PUBLISH_SNAPSHOT:-}" && -f "$SCRIPT_DIR/scripts/publicar-run.py" ]]; then
+    printf '\n'
+    python3 "$SCRIPT_DIR/scripts/publicar-run.py" "$IDROID_PUBLISH_SNAPSHOT" || true
+    return 0
+  fi
+  head=$(git -C "$SCRIPT_DIR" rev-parse --verify HEAD) || return 0
+  printf '\n¿Funcionó bien el Run y deseas preparar la actualización de edwarward/iDroid-tiann-iPhone14-Adreno en main?\nEscribe Yes... (6 caracteres exactos) para continuar o Enter para cancelar [No] '
+  IFS= read -r answer || return 0
+  [[ "$answer" == "Yes..." ]] || { echo "GitHub sin cambios."; return 0; }
+  printf 'Escribe el identificador exacto del propietario del repositorio '
+  IFS= read -r owner || return 0
+  [[ "$owner" == edwarward ]] || { echo "GitHub sin cambios."; return 0; }
+  [[ "$(git -C "$SCRIPT_DIR" rev-parse HEAD)" == "$head" &&
+     "$(git -C "$SCRIPT_DIR" branch --show-current)" == main &&
+     "$(git -C "$SCRIPT_DIR" remote get-url --push --all edwarward)" == "$remote" ]] || return 0
+  request="$SCRIPT_DIR/work/backups/$(date '+%Y%m%d_%H%M%S')"
+  (umask 077; mkdir -p "$request" && set -C && printf '%s\n' "$head" > "$request/github-pendiente.txt") &&
+    printf 'Solicitud local guardada en %s/github-pendiente.txt. Falta revisar el diff. No se ha subido nada.\n' "$request"
+}
 cleanup() {
   [ "$CLEANED" -eq 1 ] && return
   CLEANED=1
@@ -35,13 +84,17 @@ cleanup() {
   [ -f "$LOG_MAESTRO" ] && echo "  Maestro:  $LOG_MAESTRO"
   echo "  Filtrado: $LOG_FILTRADO"
   echo "  Crudo:    $LOG_RAW"
+  offer_sync
 }
 trap cleanup EXIT
-trap 'exit 0' INT TERM
+# Finish the timed keyboard read before reading the GitHub answer. In macOS
+# Bash 3.2 a second read inside the interrupted read's EXIT trap can spin.
+trap 'INTERRUPTED=1' INT
+trap 'exit 0' TERM
 
 # 2) Captura continua de logcat en segundo plano (sin ruido de adbd/sensores)
 (
-  adb -s "$SERIAL" logcat -T 1 -v time 2>/dev/null \
+  adb -s "$SERIAL" logcat -T "$LOG_FROM" -v time 2>/dev/null \
   | tee -a "$LOG_RAW" \
   | awk -v out="$LOG_FILTRADO" '
     /adbd.*service requested|sensors-hal|WifiScoreCard|HiberK hiber_report|PHH-Power.*mtkpower/ { next }
@@ -109,7 +162,21 @@ LAST_RU=0; LAST_RT=0; LAST_ZU=0; LAST_ZT=0
 # Activar pantalla alternativa y ocultar cursor (elimina el parpadeo)
 printf '\033[?1049h\033[?7l\033[?25l\033[2J\033[H'
 
-while true; do
+while [[ "$INTERRUPTED" == 0 ]]; do
+  # Let launchd fork its boot services at the original priority. The dashboard
+  # stays visible throughout boot. Apply once, only to this new session.
+  if [[ -n "$RUN_SESSION" && $PROFILE_DONE == 0 ]] && grep -aq 'orientation sync event=home-ready ' "$LOG_RAW"; then
+    pid=$(adb -s "$SERIAL" shell pidof -s dev.idroid.panel 2>/dev/null | tr -d '\r')
+    if [[ "$pid" =~ ^[0-9]+$ ]] && grep -aEq "I/iDroid *\\( *$pid\\): orientation sync event=home-ready " "$LOG_RAW" &&
+       [[ "$(adb -s "$SERIAL" shell run-as dev.idroid.panel stat -c '%i:%Z' files/panel.sock | tr -d '\r')" == "$RUN_SESSION" ]] &&
+       ANDROID_SERIAL="$SERIAL" python3 "$SCRIPT_DIR/scripts/x6878-memory.py" --apply --wait 8 --require-applied >> "$LOG_MAESTRO" 2>&1; then
+      PROFILE_DONE=1
+      PROFILE="verificado"
+    else
+      PROFILE_DONE=-1
+      PROFILE="sin confirmar · revisar log Maestro"
+    fi
+  fi
   # Leer /proc/meminfo en crudo y calcular localmente en macOS
   MEM_LINE="$(adb -s "$SERIAL" shell cat /proc/meminfo 2>/dev/null | tr -d '\r' | awk '
     /^MemTotal:/     {mt=$2}
@@ -160,7 +227,7 @@ while true; do
   printf "=== iDroid Monitor en vivo ===  %s  [Dispositivo: %s]\033[K\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$SERIAL"
   printf "Filtrado: %s\033[K\n" "$LOG_FILTRADO"
   printf "Crudo:    %s\033[K\n" "$LOG_RAW"
-  printf "\033[K\n"
+  printf "Perfil de memoria %s  |  C captura iOS en Mac  %s\033[K\n" "$PROFILE" "$CAPTURE"
   draw_bar "RAM Física"   "$LAST_RU" "$LAST_RT"
   draw_bar "ZRAM Virtual" "$LAST_ZU" "$LAST_ZT"
   draw_bar "Total (8+8)"  "$TOT_U"   "$TOT_T"
@@ -176,6 +243,25 @@ while true; do
   # Limpiar cualquier sobrante debajo de la última línea
   printf '\033[J'
   } | sed -n "1,$((LINES > 1 ? LINES - 1 : 1))p"
+  if [[ $? == 0 && -n "$MEM_LINE" && $LAST_RT -gt 0 ]] && kill -0 "$LOGCAT_PID" 2>/dev/null; then
+    LIVE=1
+  else
+    LIVE=0
+  fi
   printf '\033[J'
-  sleep 2
+  [[ "$INTERRUPTED" == 0 ]] || break
+  if [[ -t 0 ]]; then
+    if IFS= read -rsn 1 -t 2 key && [[ "$key" == [Cc] ]]; then
+      if shot=$(ANDROID_SERIAL="$SERIAL" python3 "$SCRIPT_DIR/scripts/idroid-panel.py" captura-ios 2>>"$LOG_MAESTRO"); then
+        CAPTURE=${shot##*/}
+        printf '%s\n' "$shot" >> "$LOG_MAESTRO"
+      else
+        CAPTURE="captura fallida · revisar log Maestro"
+      fi
+    fi
+  else
+    sleep 2
+  fi
 done
+trap 'exit 0' INT
+cleanup

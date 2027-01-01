@@ -847,6 +847,7 @@ public class MainActivity extends Activity {
     static final String PIN_SCREEN = "pin-screen";
     static final String GUEST_FULLSCREEN = "guest-fullscreen";
     private boolean pinAttemptedThisResume;
+    private boolean vipOwnsLockTask;
 
     /**
      * Single shared policy for right-edge gesture handling and exclusion: a right-edge swipe is
@@ -876,9 +877,13 @@ public class MainActivity extends Activity {
 
     /** Unpins if pinned so separate-affinity activities like SettingsActivity can launch. */
     void unpinIfPinned() {
-        if (!isScreenPinned()) return;
+        if (!isScreenPinned()) {
+            vipOwnsLockTask = false;
+            return;
+        }
         try {
             stopLockTask();
+            vipOwnsLockTask = false;
         } catch (IllegalStateException | SecurityException e) {
             android.util.Log.w("iDroid", "stopLockTask failed", e);
         }
@@ -890,11 +895,39 @@ public class MainActivity extends Activity {
     }
 
     void toggleGuestFullscreen() {
+        if (!phone) return;
+        boolean enable = !isGuestFullscreen();
+        if (!enable && vipOwnsLockTask) {
+            unpinIfPinned();
+            if (vipOwnsLockTask) return; // keep the exit control available for a retry
+        }
         getSharedPreferences("panel", MODE_PRIVATE).edit()
-                .putBoolean(GUEST_FULLSCREEN, !isGuestFullscreen()).apply();
+                .putBoolean(GUEST_FULLSCREEN, enable).apply();
+        syncVipTask();
         applyImmersiveMode();
         if (panel != null) panel.refreshGestureExclusion();
         syncPerformanceOverlay(isInPictureInPictureMode());
+    }
+
+    /** Reconcile the saved switch after relaunch and after returning from Settings.
+     * Never release a task lock acquired by the user or another component. */
+    private void syncVipTask() {
+        if (!isGuestFullscreen()) {
+            if (vipOwnsLockTask) unpinIfPinned();
+            return;
+        }
+        if (!resumed || !hasWindowFocus() || isInMultiWindowMode() ||
+                isInPictureInPictureMode() || isScreenPinned()) return;
+        vipOwnsLockTask = false;
+        try {
+            android.app.admin.DevicePolicyManager policy = getSystemService(android.app.admin.DevicePolicyManager.class);
+            if (policy != null && policy.isLockTaskPermitted(getPackageName())) {
+                startLockTask();
+                vipOwnsLockTask = true;
+            }
+        } catch (SecurityException | IllegalStateException e) {
+            android.util.Log.i("iDroid", "VIP uses immersive mode on this device");
+        }
     }
 
     /**
@@ -1224,15 +1257,17 @@ public class MainActivity extends Activity {
         if (orientationLock != null) applyRequestedOrientation(orientationLock.currentRequestedOrientation());
     }
 
-    private static final String PANEL_ROTATION = "quick-actions-rotation";
+    static final String PANEL_ROTATION = "quick-actions-rotation";
 
     int panelRotation() {
         int mode = getSharedPreferences("panel", MODE_PRIVATE).getInt(PANEL_ROTATION, 0);
-        return mode == 1 || mode == 2 ? mode : 0;
+        return mode >= QuickPanel.FOLLOW && mode <= QuickPanel.SENSOR ? mode : QuickPanel.FOLLOW;
     }
 
     void setPanelRotation(int mode) {
+        if (!phone) return;
         getSharedPreferences("panel", MODE_PRIVATE).edit().putInt(PANEL_ROTATION, mode).apply();
+        if (orientationLock != null) orientationLock.onPanelChanged();
         syncRequestedOrientation();
     }
 
@@ -1241,12 +1276,16 @@ public class MainActivity extends Activity {
         // Keep following iOS in the background so Auto restores its latest lock state.
         if (phone) {
             int mode = panelRotation();
-            if (mode == 1) orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
-            if (mode == 2) orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+            if (mode == QuickPanel.PORTRAIT) orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+            if (mode == QuickPanel.LANDSCAPE) orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+            if (mode == QuickPanel.SENSOR && orientation != android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+                orientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
         }
         if (orientation != appliedOrientation) {
             appliedOrientation = orientation;
-            panel.setPortraitLocked(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            panel.setFixedRotation(orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    ? QuickPanel.PORTRAIT : orientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    ? QuickPanel.LANDSCAPE : QuickPanel.FOLLOW);
             int previous = getRequestedOrientation();
             setRequestedOrientation(orientation);
             android.view.Display display = currentDisplay();
@@ -1392,6 +1431,7 @@ public class MainActivity extends Activity {
         }
         updatePip();
         applyPanelBrightness();
+        syncVipTask();
         applyImmersiveMode();
         if (panel != null) panel.refreshGestureExclusion();
         syncPerformanceOverlay(isInPictureInPictureMode());
@@ -1458,6 +1498,7 @@ public class MainActivity extends Activity {
                 pendingQuickActions = false;
                 quickActions.show();
             } else floatWatchIfReady();
+            syncVipTask();
             applyImmersiveMode();
             if (wantsScreenPin() && !pinAttemptedThisResume && !isScreenPinned() && !isInPictureInPictureMode()) {
                 pinAttemptedThisResume = true;
@@ -1939,6 +1980,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (vipOwnsLockTask) unpinIfPinned();
         // A replacement activity owns the guest now: a settling lock or deferred
         // link stop from this one must not lock its guest or retire its link.
         volumeHandler.removeCallbacks(stopLinkWhenLockSettles);

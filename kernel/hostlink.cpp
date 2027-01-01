@@ -431,7 +431,9 @@ bool inline_video(uint64_t frame, uint8_t* dst, uint32_t w, uint32_t h, bool pho
   if (!iosurface::hold(id, &src, &base)) return false;
   struct Unhold { uint32_t id; ~Unhold() { iosurface::unhold(id); } } unhold{id};
   uint32_t top = 0, rows = 0;
-  const bool is_yt = !photos && !reader && proc::active_application("/YouTube.app/YouTube");
+  const bool is_player = !photos && !reader &&
+                         (proc::active_application("/YouTube.app/YouTube") ||
+                          proc::active_application("/Developer.app/Developer"));
   if (photos) {
     // The portrait player fills the screen between the top and bottom
     // controls. Never draw over the grid, a thumbnail or an existing picture.
@@ -442,7 +444,7 @@ bool inline_video(uint64_t frame, uint8_t* dst, uint32_t w, uint32_t h, bool pho
     if (dark < 432) return false;
     rows = h;
   } else {
-    const auto box = video::aperture(dst, w, h, src.width, src.height, is_yt || reader);
+    const auto box = video::aperture(dst, w, h, src.width, src.height, is_player || reader);
     top = box.top;
     rows = box.rows;
   }
@@ -451,7 +453,7 @@ bool inline_video(uint64_t frame, uint8_t* dst, uint32_t w, uint32_t h, bool pho
   if (n < 4 || n % 180 == 0)
     logf("panel: video %ux%u fmt=%#x pl=%u id=%u aperture y=%u h=%u on %ux%u yt=%d ph=%d",
          unsigned(src.width), unsigned(src.height), src.pixel_format, src.plane_count, id,
-         top, rows, w, h, is_yt, photos);
+         top, rows, w, h, is_player, photos);
   if (!rows || !src.plane_count || !scaler::knows(src)) return false;
   // Camera stores portrait clips as landscape samples with a clockwise turn.
   const bool turn = photos && src.width > src.height;

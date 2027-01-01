@@ -28,7 +28,8 @@ final class QuickStyle {
     private static final QuickLabel[] COLORS = {QuickLabel.GRAPHITE, QuickLabel.BLUE,
             QuickLabel.GREEN, QuickLabel.PURPLE, QuickLabel.ROSE};
     // Row count first, matching the accessibility announcement in QuickButton.
-    private static final String[] LAYOUTS = {"5 × 2", "2 × 5", "1 × 10", "10 × 1"};
+    private static final String[] LAYOUTS = {QuickPanel.dimensions(0), QuickPanel.dimensions(1),
+            QuickPanel.dimensions(2), QuickPanel.dimensions(3)};
 
     private int layout, opacity, color;
     int size;

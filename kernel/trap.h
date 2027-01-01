@@ -237,10 +237,11 @@ int32_t audit_auid_of(int32_t asid);
 struct AuditIdentity { int32_t asid, auid; };
 AuditIdentity audit_identity_of_pid(int32_t pid);
 
-// fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner and the mode of a
-// descriptor together, an id or a mode of -1 leaving it alone, ACLs not kept; the superuser
-// moves the owner and the owner moves the group to one of its own. 0 or an errno.
-int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode);
+// fchmod_extended(fd, uid, gid, mode, xsecurity) (bsd_fs.cpp): the owner, mode and ACL of a
+// descriptor together, an id or a mode of -1 leaving it alone; the superuser moves the owner
+// and the owner moves the group to one of its own. 0 or an errno.
+int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode,
+                    bool has_acl = false, const void* acl_data = nullptr, size_t acl_len = 0);
 
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);

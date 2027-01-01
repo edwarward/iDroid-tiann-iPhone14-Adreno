@@ -10,7 +10,7 @@ import android.graphics.drawable.Drawable;
 
 /** Stroked glyphs in the same 24-unit square as the panel's navigation vectors. */
 final class QuickIcon extends Drawable {
-    enum Kind { HANDLE, CONTROL, CAPTURE, ROTATION, SIZE, OPACITY }
+    enum Kind { HANDLE, CONTROL, CAPTURE, ROTATION, LANDSCAPE, NOTIFICATIONS, SIZE, OPACITY }
     private final Kind kind;
     private final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -56,6 +56,15 @@ final class QuickIcon extends Drawable {
                 c.drawLine(7.25f, 3.75f, 10, 6.75f, pen);
                 c.drawRoundRect(8.5f, 11.5f, 15.5f, 17, 1, 1, pen);
                 c.drawArc(10, 7.75f, 14, 13, 180, 180, false, pen);
+                break;
+            case LANDSCAPE:
+                c.drawRoundRect(2, 5.5f, 22, 18.5f, 3, 3, pen);
+                c.drawLine(5, 10, 5, 14, pen);
+                break;
+            case NOTIFICATIONS:
+                c.drawRoundRect(3, 3, 21, 9, 2.5f, 2.5f, pen);
+                c.drawLine(7, 14, 12, 19, pen);
+                c.drawLine(12, 19, 17, 14, pen);
                 break;
             case CAPTURE:
                 for (int i = 0; i < 4; i++) {

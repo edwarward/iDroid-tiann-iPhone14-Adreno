@@ -2576,28 +2576,32 @@ int32_t volume_dev(int fd) {
   return volume_dev(host_path);
 }
 
-// fchmod_extended(fd, uid, gid, mode, xsecurity): the owner and the mode of a descriptor in
-// one call, as chmod_extended() does for a path. An id or a mode of -1 leaves it alone, and
-// ACLs are not kept. 0 or a Darwin errno.
-int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
+// fchmod_extended(fd, uid, gid, mode, xsecurity): the owner, mode and ACL of a descriptor in
+// one call, as chmod_extended() does for a path. An id or a mode of -1 leaves it alone.
+// 0 or a Darwin errno.
+int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode,
+                    bool has_acl, const void* acl_data, size_t acl_len) {
   struct stat st;
   if (fstat(fd, &st) != 0) return d::err(errno);
   // Nothing asked for: no attribute is set and none is authorized, so this succeeds for
   // anyone with the descriptor.
-  if (uid == 0xffffffffu && gid == 0xffffffffu && mode == -1) return 0;
+  if (uid == 0xffffffffu && gid == 0xffffffffu && mode == -1 && !has_acl) return 0;
   d::apply_guest_mode(st, nullptr, fd);
   const proc::Cred& cr = proc::cred();
   // As fchown()'s and setattrlist's: the owner is the superuser's to move, and the group is
-  // the owner's to move, to one of its own.
+  // the owner's to move, to one of its own. Replacing an ACL requires ownership.
+  const bool owner = cr.euid == 0 || st.st_uid == cr.euid;
   if (uid != 0xffffffffu && uid != st.st_uid && cr.euid != 0) return d::EPERM_;
   if (gid != 0xffffffffu && gid != st.st_gid && cr.euid != 0 &&
       (st.st_uid != cr.euid || gid != cr.egid))
     return d::EPERM_;
+  if (has_acl && !owner) return d::EPERM_;
   int r = 0;
   if (uid != 0xffffffffu || gid != 0xffffffffu)
     r = d::set_owner(nullptr, fd, uid == 0xffffffffu ? st.st_uid : uid,
                      gid == 0xffffffffu ? st.st_gid : gid);
   if (!r && mode != -1) r = d::set_guest_mode(nullptr, fd, static_cast<uint32_t>(mode));
+  if (!r && has_acl) r = d::set_guest_acl(nullptr, fd, true, acl_data, acl_len);
   return r;
 }
 
@@ -2867,13 +2871,30 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     }
     case B_chmod_extended: {
-      // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; ACLs are
-      // not kept.
+      // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone; xsecurity's ACL
+      // is stored in user.idroid.acl (matching setattrlist and mkdir_extended).
+      uint8_t acl[d::kAclMaxSize];
+      size_t acl_len = 0;
+      const bool has_acl = a[4] != 0;
+      if (has_acl && (e = copy_in_filesec(a[4], acl, sizeof acl, &acl_len))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
       if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       int r = 0;
-      if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
+      if (has_acl) {
+        struct stat st;
+        if (stat(hp, &st) != 0) r = d::err(errno);
+        else {
+          d::apply_guest_mode(st, hp, -1);
+          const proc::Cred& cr = proc::cred();
+          if (cr.euid != 0 && st.st_uid != cr.euid) r = d::EPERM_;
+        }
+      }
+      if (!r && static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
+      if (!r && has_acl) r = d::set_guest_acl(hp, -1, true, acl_len ? acl : nullptr, acl_len);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }
@@ -2907,8 +2928,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_fchmod_extended: {
       // (fd, uid, gid, mode, xsecurity): chmod_extended() on a descriptor.
       if (sandbox::fd_denied(static_cast<int>(a[0]), true)) { *out = Sys::fail(d::EPERM_); return true; }
+      uint8_t acl[d::kAclMaxSize];
+      size_t acl_len = 0;
+      const bool has_acl = a[4] != 0;
+      if (has_acl && (e = copy_in_filesec(a[4], acl, sizeof acl, &acl_len))) {
+        *out = Sys::fail(e);
+        return true;
+      }
       int r = fchmod_extended(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]),
-                              static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3]));
+                              static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3]),
+                              has_acl, acl_len ? acl : nullptr, acl_len);
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
     }

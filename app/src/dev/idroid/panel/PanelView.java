@@ -180,7 +180,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final Object lock = new Object();
     private Bitmap frame;              // guarded by lock
     private final Matrix frameMatrix = new Matrix();
-    private boolean portraitLocked;   // UI thread
+    private volatile int fixedRotation; // UI writes, a frame-size change can lay out on the reader
     private int quarterTurns;          // guarded by lock: 0=portrait, 1=90deg CCW, 2=180deg, 3=90deg CW
     private boolean surfaceReady;      // guarded by lock
     private SurfaceHolder externalHolder;  // guarded by lock; the external display macOS or tvOS is on
@@ -262,7 +262,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private int exclusionLeftW, exclusionRightW;
-    private boolean exclusionRightEdge;
+    private boolean exclusionRightEdge, exclusionVip;
     private float exclusionDensity;
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
     private final AtomicBoolean controlsRefreshQueued = new AtomicBoolean();
@@ -476,7 +476,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             this.link = link;
             q = quarterTurns;
         }
-        if (link != null) link.setDisplayQuarterTurns(q);
+        if (link != null) link.setDisplayQuarterTurns(q, QuickPanel.locked(fixedRotation));
         onConnection(link, 0);
     }
 
@@ -528,16 +528,20 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     // Large displays can ignore the activity orientation request. Keep frames, touch
     // coordinates and sensor reports in the same orientation even in a wide window.
-    void setPortraitLocked(boolean locked) {
-        if (portraitLocked == locked) return;
+    boolean isLandscape() {
+        synchronized (lock) { return (quarterTurns & 1) != 0; }
+    }
+
+    void setFixedRotation(int mode) {
+        if (fixedRotation == mode) return;
         cancelTouches();
-        portraitLocked = locked;
+        fixedRotation = mode;
         syncRotation();
     }
 
     private int displayQuarterTurns(int width, int height) {
         int q = 0;
-        if (!watch && !mac && !homeView && remote == null && !portraitLocked) {
+        if (!watch && !mac && !homeView && remote == null) {
             Display d = getDisplay();
             int rot = d != null ? d.getRotation() : Surface.ROTATION_0;
             q = rot & 3;
@@ -553,6 +557,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 }
             }
             if (naturalLandscape) q = (q + 1) & 3;
+            q = QuickPanel.turns(fixedRotation, q);
         }
         return q;
     }
@@ -665,13 +670,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int minW = (int) Math.ceil(GESTURE_EXCLUSION_WIDTH_DP * density);
         int leftW = Math.min(width / 2, Math.max(minW, sysLeft));
         int rightW = Math.min(width / 2, Math.max(minW, sysRight));
-        int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
+        // Request both sides in immersive VIP. Android still decides the allowed area.
+        boolean vip = getContext() instanceof MainActivity && ((MainActivity)getContext()).isGuestFullscreen();
+        int exclH = vip ? height : Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
         if (leftW <= 0 || exclH <= 0) return;
         boolean excludeRight = MainActivity.rightEdgeForwardsToIos(getContext());
         if (exclusionActive && width == exclusionWidth && height == exclusionHeight
                 && leftW == exclusionLeftW && rightW == exclusionRightW
-                && excludeRight == exclusionRightEdge && density == exclusionDensity) return;
+                && excludeRight == exclusionRightEdge && vip == exclusionVip && density == exclusionDensity) return;
         exclusionActive = true;
+        exclusionVip = vip;
         exclusionWidth = width;
         exclusionHeight = height;
         exclusionLeftW = leftW;
@@ -927,7 +935,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             outline.rewind();
             if (watch) outline.addRoundRect(screen, (r - l) * WATCH_CORNER, (r - l) * WATCH_CORNER, android.graphics.Path.Direction.CW);
         }
-        if (target != null) target.setDisplayQuarterTurns(q);
+        if (target != null) target.setDisplayQuarterTurns(q, QuickPanel.locked(fixedRotation));
         pixelScale = panelWidth > 0 ? (r - l) / (float) panelWidth : 0;
         placeLayer();
         Runnable told = onLayout;
@@ -1992,7 +2000,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (isConnected) {
             int q;
             synchronized (lock) { q = quarterTurns; }
-            source.setDisplayQuarterTurns(q);
+            source.setDisplayQuarterTurns(q, QuickPanel.locked(fixedRotation));
             postDelayed(next, readyAtLatest);
         }
         if (!isConnected) {
@@ -2159,6 +2167,18 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         android.util.DisplayMetrics m = getResources().getDisplayMetrics();
         float dpi = m.ydpi >= 100 && m.ydpi <= 1000 ? m.ydpi : m.densityDpi;  // some report no ydpi
         float band = RIM_MM / 25.4f * dpi;
+        // A swipe starting just inside Android's mandatory strips still reaches
+        // SpringBoard as a rim touch. RimTouch preserves taps at their true position.
+        if (Build.VERSION.SDK_INT >= 30 && getContext() instanceof MainActivity
+                && ((MainActivity)getContext()).isGuestFullscreen()) {
+            android.view.WindowInsets insets = getRootWindowInsets();
+            if (insets != null) {
+                android.graphics.Insets system = insets.getInsetsIgnoringVisibility(
+                        android.view.WindowInsets.Type.mandatorySystemGestures());
+                int inset = py < getHeight() * .5f ? system.top : system.bottom;
+                band = Math.max(band, Math.min(getHeight() / 10f, inset + 12 * m.density));
+            }
+        }
         synchronized (lock) {
             if (nativeSizeLayout) {
                 return PhoneDisplay.snapToHostRim(py, getHeight(), screen.top, screen.bottom, band);
@@ -2320,11 +2340,21 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     void screenshot() {
-        if (canStartShortcut()) link.screenshot();
+        if (!canStartShortcut()) return;
+        if (getContext() instanceof Activity && (((Activity)getContext()).getWindow().getAttributes().flags
+                & WindowManager.LayoutParams.FLAG_SECURE) != 0) return;
+        if (Build.VERSION.SDK_INT < 29) {
+            link.screenshot();
+            return;
+        }
+        int turns;
+        synchronized (lock) { turns = quarterTurns; }
+        PanelCapture.save(this, link, turns);
     }
 
     void appSwitcher() { edgeSwipe(.50f, 1f, .62f, 448, 300); }
     void controlCenter() { edgeSwipe(.89f, 0f, .58f, 280, 0); }
+    void notificationCenter() { edgeSwipe(.20f, 0f, .60f, 280, 0); }
 
     // A short press on the iOS side button is reversible, even with the display off.
     void toggleScreen() {

@@ -218,6 +218,14 @@ final class OrientationLockSync {
     }
 
     private void onAndroidSettingChanged() {
+        syncLock(false);
+    }
+
+    void onPanelChanged() {
+        syncLock(true);
+    }
+
+    private void syncLock(boolean panelAction) {
         boolean androidLocked = readAndroidLocked();
         boolean settled = orientationSettled.getAsBoolean();
         long now = SystemClock.uptimeMillis();
@@ -227,8 +235,9 @@ final class OrientationLockSync {
         synchronized (STATE_LOCK) {
             if (!started || sharedState == null || syncedDevice != device) return;
             state = sharedState;
-            decision = state.onAndroidChanged(androidLocked, settled, now);
-            seq = settleLocked(state, decision, now, "android-setting", -1);
+            decision = panelAction ? state.onPanelChanged(androidLocked, settled, now)
+                    : state.onAndroidChanged(androidLocked, settled, now);
+            seq = settleLocked(state, decision, now, panelAction ? "panel" : "android-setting", -1);
         }
         applyDecision(state, decision, seq);
     }
@@ -410,7 +419,10 @@ final class OrientationLockSync {
     }
 
     private boolean readAndroidLocked() {
-        return Settings.System.getInt(app.getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, 0) == 0;
+        boolean locked = Settings.System.getInt(app.getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, 0) == 0;
+        if (device != Device.PHONE) return locked;
+        int mode = app.getSharedPreferences("panel", Context.MODE_PRIVATE).getInt(MainActivity.PANEL_ROTATION, 0);
+        return QuickPanel.guestLock(mode, locked);
     }
 
     private int readGuestFile() {

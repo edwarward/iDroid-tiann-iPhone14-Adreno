@@ -5,6 +5,8 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageButton;
@@ -111,18 +113,7 @@ final class GuestQuickActions {
         glyph(QuickIcon.Kind.CONTROL, activity.getString(R.string.nav_control), panel::controlCenter);
         ImageButton lock = add(0, QuickLabel.ROTATION.in(activity));
         lock.setImageDrawable(new QuickIcon(QuickIcon.Kind.ROTATION));
-        if (android.os.Build.VERSION.SDK_INT >= 30) lock.setStateDescription(QuickLabel.ROTATION_HINT.in(activity));
-        lock.setOnClickListener(v -> {
-            int current = panel.getWidth() > panel.getHeight() ? 2 : 1;
-            activity.setPanelRotation(activity.panelRotation() == 0 ? current : 0);
-            updateRotation(lock);
-        });
-        lock.setOnLongClickListener(v -> {
-            activity.setPanelRotation(panel.getWidth() > panel.getHeight() ? 1 : 2);
-            updateRotation(lock);
-            return true;
-        });
-        updateRotation(lock);
+        glyph(QuickIcon.Kind.NOTIFICATIONS, activity.getString(R.string.nav_notifications), panel::notificationCenter);
 
         ImageButton grid = add(R.drawable.nav_layout, QuickLabel.STYLE_HINT.in(activity));
         grid.setOnClickListener(v -> menu.nextLayout());
@@ -136,13 +127,6 @@ final class GuestQuickActions {
         });
         ImageButton forward = button(R.drawable.ic_tray_back, QuickLabel.FORWARD.in(activity), panel::forward);
         forward.setScaleX(-1);
-        ImageButton vip = add(R.drawable.nav_pin, QuickLabel.VIP.in(activity));
-        vip.setOnClickListener(v -> {
-            activity.toggleGuestFullscreen();
-            updateVip(vip);
-            menu.requestApplyInsets();
-        });
-        updateVip(vip);
         glyph(QuickIcon.Kind.CAPTURE, QuickLabel.CAPTURE.in(activity), panel::screenshot);
         ImageButton power = add(R.drawable.nav_restart, QuickLabel.POWER.in(activity));
         power.setOnClickListener(v -> {
@@ -153,15 +137,79 @@ final class GuestQuickActions {
             more();
             return true;
         });
+
+        // Keep VIP and landscape in slots 11 and 12 in every layout.
+        ImageButton vip = add(R.drawable.nav_pin, QuickLabel.VIP.in(activity));
+        vip.setOnClickListener(v -> {
+            if (menu == null || !v.isShown() || !v.hasWindowFocus()) return;
+            activity.toggleGuestFullscreen();
+            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            updateVip(vip);
+            menu.requestApplyInsets();
+        });
+        new PinHold(vip);
+        updateVip(vip);
+        ImageButton wide = add(0, activity.getString(R.string.nav_quick_landscape));
+        wide.setImageDrawable(new QuickIcon(QuickIcon.Kind.LANDSCAPE));
+        lock.setOnClickListener(v -> {
+            activity.setPanelRotation(QuickPanel.toggleLock(activity.panelRotation(), panel.isLandscape()));
+            updateRotation(lock, wide);
+        });
+        wide.setOnClickListener(v -> {
+            activity.setPanelRotation(QuickPanel.toggleLandscape(activity.panelRotation()));
+            updateRotation(lock, wide);
+        });
+        updateRotation(lock, wide);
         menu.attach(activity.findViewById(android.R.id.content));
         updateButton();
         if (!menu.isInTouchMode()) menu.requestFocus();
     }
 
-    private void updateRotation(ImageButton button) {
-        boolean locked = activity.panelRotation() != 0;
+    /** A drag is intercepted by QuickButton and cancels the hold. Keep performClick for accessibility. */
+    private static final class PinHold implements View.OnTouchListener, View.OnAttachStateChangeListener, Runnable {
+        private final ImageButton button;
+
+        PinHold(ImageButton button) {
+            this.button = button;
+            button.setOnTouchListener(this);
+            button.addOnAttachStateChangeListener(this);
+        }
+
+        private void cancel() {
+            button.removeCallbacks(this);
+            button.setPressed(false);
+        }
+
+        @Override public boolean onTouch(View v, MotionEvent event) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                cancel();
+                button.setPressed(true);
+                button.postDelayed(this, QuickPanel.PIN_HOLD_MS);
+            } else if (action != MotionEvent.ACTION_MOVE || event.getPointerCount() != 1
+                    || event.getX() < 0 || event.getX() >= v.getWidth()
+                    || event.getY() < 0 || event.getY() >= v.getHeight()) {
+                cancel();
+            }
+            return true;
+        }
+
+        @Override public void run() {
+            boolean held = button.isPressed();
+            cancel();
+            if (held && button.isAttachedToWindow()) button.performClick();
+        }
+        @Override public void onViewDetachedFromWindow(View v) { cancel(); }
+        @Override public void onViewAttachedToWindow(View v) {}
+    }
+
+    private void updateRotation(ImageButton button, ImageButton wide) {
+        boolean locked = QuickPanel.locked(activity.panelRotation());
+        boolean landscape = activity.panelRotation() == QuickPanel.LANDSCAPE;
         menu.select(button, locked);
         button.setContentDescription((locked ? QuickLabel.UNLOCK : QuickLabel.ROTATION).in(activity));
+        menu.select(wide, landscape);
+        wide.setContentDescription(activity.getString(landscape ? R.string.nav_quick_portrait : R.string.nav_quick_landscape));
     }
 
     private void updateVip(ImageButton button) {
@@ -171,7 +219,7 @@ final class GuestQuickActions {
         button.setContentDescription(label);
     }
 
-    /** Keep administrative and optional Watch actions out of the ten daily controls. */
+    /** Keep administrative and optional Watch actions out of the daily controls. */
     private void more() {
         String[] items = {activity.getString(R.string.settings_title), activity.getString(R.string.boot_restart),
                 activity.getString(R.string.companion_open), activity.getString(R.string.companion_remote)};

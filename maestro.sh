@@ -3,7 +3,7 @@
 # maestro.sh — Sistema de compilación, despliegue y telemetría en tiempo real de un solo comando
 # Enfoque exclusivo: iOS 27.2.1 (iPhone 14, iPhone14,7) + dispositivos Android multi-marca
 # Uso:
-#   ./maestro.sh                 → 5 fases de Run (reiniciar solo iOS y mostrar el monitor)
+#   ./maestro.sh                 → 5 fases de Run (abrir o recuperar iOS y mostrar el monitor)
 #   ./maestro.sh --run-only      → abre la sesión instalada y el monitor
 #   ./maestro.sh --rebuild-gpu   → fuerza recompilación de pila vGPU
 #   ./maestro.sh --serial <ID>   → selecciona dispositivo específico
@@ -17,10 +17,10 @@ cd "$REPO"
 
 # Android Studio's Maestro_iDroid invokes this file without arguments.
 # Keep that path isolated from the deploy, root and firmware phases.
-if (( $# == 0 )) || [[ $# == 1 && $1 == --reiniciar ]]; then
+if (( $# == 0 )) || [[ $# == 1 && $1 == --run-only ]]; then
+  exec bash "$REPO/scripts/idroid-seguro.sh" --run-only
+elif [[ $# == 1 && $1 == --reiniciar ]]; then
   exec bash "$REPO/scripts/idroid-seguro.sh" --reiniciar
-elif [[ $# == 1 && $1 == --run-only ]]; then
-  exec bash "$REPO/scripts/idroid-seguro.sh"
 fi
 
 LOCK_DIR="/tmp/idroid_maestro.lock"
@@ -162,6 +162,13 @@ fase1_detectar_dispositivo() {
     fi
   else
     echo "  Modo: ESTÁNDAR (adb root no disponible)"
+  fi
+  if [ "$DEV_ROOT" = "0" ]; then
+    echo "  [INFO] Dispositivo sin root (uid=2000). El shim arm64e se aplica dentro del invitado, no en Android."
+  else
+    adb -s "$ANDROID_SERIAL" root >/dev/null 2>&1 || true
+    adb -s "$ANDROID_SERIAL" wait-for-device 2>/dev/null || true
+    echo "  [INFO] Root activo (uid=0) antes de fase4_lanzar."
   fi
   export DEV_ROOT DEV_MAN DEV_MOD DEV_REL DEV_SDK DEV_GPU DEV_RAM DEV_SWAP
 }
@@ -336,7 +343,8 @@ ANDROID
     echo "  Copia de .ipa verificada."
   fi
 
-  if [ "$DEV_ROOT" = "1" ]; then
+  # The X6878 profile runs once the new iOS processes can be identified.
+  if [ "$DEV_ROOT" = "1" ] && [ "$DEV_MOD" != "Infinix X6878" ]; then
     # Usar la zRAM existente. No desactivar PSI ni reiniciar lmkd durante el arranque.
     adb -s "$ANDROID_SERIAL" shell sysctl -w vm.swappiness=100 2>/dev/null || true
     adb -s "$ANDROID_SERIAL" shell sysctl -w vm.page-cluster=0 2>/dev/null || true
@@ -364,7 +372,10 @@ fase4_lanzar() {
     sleep 2
   fi
 
-  if [ "$DEV_ROOT" = "1" ]; then
+  if [ "$DEV_MOD" = "Infinix X6878" ]; then
+    python3 scripts/x6878-memory.py --apply --wait 18 ||
+      echo "No se confirmó el perfil de memoria. Revisa la salida anterior." >&2
+  elif [ "$DEV_ROOT" = "1" ]; then
     # Esperar a que el invitado se bifurque para que sus hijos no hereden el ajuste.
     # Android recupera el control al cambiar de actividad. No dejar un bucle como root.
     adb -s "$ANDROID_SERIAL" shell sh -s <<'ANDROID'

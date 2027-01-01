@@ -88,6 +88,7 @@ final class PanelLink {
     private final android.content.Context context;
     private MotionSensors sensors;
     private volatile int displayQuarterTurns;
+    private boolean holdOrientation;
     private final PanelOutbox outbox = new PanelOutbox();
     private final PanelOutput outgoing = outbox.input;
     private long macTextUntil;
@@ -129,7 +130,7 @@ final class PanelLink {
         this.path = path;
         started = true;
         sensors = new MotionSensors(context, this);
-        sensors.setDisplayQuarterTurns(displayQuarterTurns);
+        sensors.setDisplayQuarterTurns(displayQuarterTurns, holdOrientation);
         reader = new Thread(this::readLoop, "panel-link-in");
         writer = new Thread(this::writeLoop, "panel-link-out");
         reader.start();
@@ -205,11 +206,10 @@ final class PanelLink {
     }
 
     /** Syncs iOS's device orientation sensor with Android's display rotation (0..3). */
-    void setDisplayQuarterTurns(int quarterTurns) {
+    synchronized void setDisplayQuarterTurns(int quarterTurns, boolean fixed) {
         displayQuarterTurns = quarterTurns & 3;
-        MotionSensors ms;
-        synchronized (this) { ms = sensors; }
-        if (ms != null) ms.setDisplayQuarterTurns(displayQuarterTurns);
+        holdOrientation = fixed;
+        if (sensors != null) sensors.setDisplayQuarterTurns(displayQuarterTurns, fixed);
     }
 
     /** Re-emits the current display orientation once iOS's Home Screen is up. */
@@ -294,6 +294,24 @@ final class PanelLink {
     static void tap(File path, int usage) throws IOException {
         try (HostSocket s = HostSocket.connect(path)) {
             s.getOutputStream().write(keys(PAGE_CONSUMER, usage, true, usage, false).array());
+        }
+    }
+
+    PanelSnapshot snapshot() throws IOException {
+        final int generation;
+        synchronized (this) {
+            if (!canInput()) throw new IOException("inactive panel");
+            generation = connection;
+        }
+        // A separate connection receives the current image even when our long-lived
+        // connection opted out of duplicate frames from the direct GPU layer.
+        try (HostSocket s = HostSocket.connect(path)) {
+            s.setSoTimeout(2000);
+            PanelSnapshot frame = PanelSnapshot.read(s.getInputStream());
+            synchronized (this) {
+                if (generation != connection || !canInput()) throw new IOException("panel changed");
+            }
+            return frame;
         }
     }
 

@@ -1226,10 +1226,12 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
   }
   Local l;
   if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id, true); return kIOReturnNoMemory; }
-  // Native YouTube hands the decoder surfaces to mediaplaybackd, not to
-  // the app. Never publish background media into an unrelated app.
+  // Native players (YouTube, App Store, Developer) hand the decoder surfaces to
+  // mediaplaybackd, not to the app. Never publish background media into an unrelated app.
   const bool native = decoded && program_is("mediaplaybackd") &&
-                      proc::active_application("/YouTube.app/YouTube");
+                      (proc::active_application("/YouTube.app/YouTube") ||
+                       proc::active_application("/AppStore.app/AppStore") ||
+                       proc::active_application("/Developer.app/Developer"));
   const bool photos = decoded && !native && (program_is("Photos") || program_is("mediaplaybackd") ||
                       program_is("backboardd")) && proc::active_application("/Photos.app/Photos");
   const bool web = decoded && program_is("com.apple.WebKit.GPU");
@@ -1638,6 +1640,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
             s.decoded = (biplanar_format(p.pixel_format) && program_is("videocodecd")) ||
                         (triplanar_format(p.pixel_format) &&
                          (program_is("YouTube") || program_is("videocodecd")));
+            if (!s.decoded && biplanar_format(p.pixel_format) && program_is("AppStore")) {
+              static std::atomic<bool> logged{false};
+              if (!logged.exchange(true))
+                logf("iosurface: AppStore created biplanar surface fmt=%#x %llux%llu pl=%u",
+                     p.pixel_format, (unsigned long long)p.width, (unsigned long long)p.height,
+                     p.plane_count);
+            }
             g->slots_used = std::max(g->slots_used, static_cast<uint32_t>(&s - g->s) + 1);
             count_holder(s, 1);
             break;
@@ -1972,7 +1981,9 @@ uint64_t web_frame(uint64_t now_ms, bool& photos, int32_t& reader) {
   if (frame && uint32_t(now_ms - (frame >> 32)) <= 300) return frame;
   const uint64_t native = g->native_frame.load(std::memory_order_acquire);
   if (native && uint32_t(now_ms - (native >> 32)) <= 2000 &&
-      proc::active_application("/YouTube.app/YouTube")) return native;
+      (proc::active_application("/YouTube.app/YouTube") ||
+       proc::active_application("/AppStore.app/AppStore") ||
+       proc::active_application("/Developer.app/Developer"))) return native;
   const uint64_t photo = g->photos_frame.load(std::memory_order_acquire);
   photos = photo && proc::active_application("/Photos.app/Photos");
   return photos ? photo : 0;

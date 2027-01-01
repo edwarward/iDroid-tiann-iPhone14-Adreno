@@ -36,5 +36,8 @@
     <string name="nav_output">Salida multimedia de Android</string>
     <string name="nav_pin">Fijar iOS a pantalla completa</string>
     <string name="nav_unpin">Restaurar la vista de iOS</string>
-    <string name="nav_pin_detail">La chincheta oculta las barras y los FPS y deja los gestos laterales a iOS. Vuelve a tocarla para restaurar tu vista. Los gestos obligatorios de Android siguen disponibles.</string>
+    <string name="nav_pin_detail">Oculta las barras de Android y los FPS. Mantén la chincheta 2,5 segundos para cambiar. Android puede reservar gestos si el dispositivo no permite fijar la tarea. Usa los dos accesos del panel para las notificaciones y el Centro de control de iOS.</string>
+    <string name="nav_quick_guide">Mantén la chincheta 2,5 segundos para activar o salir de VIP. El candado fija el giro actual o vuelve a automático. El teléfono alterna entre horizontal y vertical en apps compatibles. Las capturas se guardan en Pictures/iDroid desde Android 10. Mantén la cuadrícula para ajustar color, tamaño y opacidad. Mantén el botón de encendido para ver más opciones.</string>
+    <string name="nav_quick_landscape">Poner en horizontal</string>
+    <string name="nav_quick_portrait">Poner en vertical</string>
 </resources>

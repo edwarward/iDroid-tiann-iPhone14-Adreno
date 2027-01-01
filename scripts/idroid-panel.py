@@ -3,10 +3,13 @@
 """Invoke only the exact quick actions exposed by the foreground phone panel."""
 import os
 import re
+import select as io_select
+import struct
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 PKG = "dev.idroid.panel"
@@ -52,15 +55,15 @@ def select(nodes, kind, labels, key="text"):
     return matches[0]
 
 
-def press(node, hold=False):
+def press(node, hold=False, *, pin=False):
     match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
     require(match and (not hold or node.get("long-clickable") == "true"), "Botón no disponible.")
     l, t, r, b = map(int, match.groups())
     require(l < r and t < b, "Botón sin área visible.")
     x, y = str((l + r) // 2), str((t + b) // 2)
     foreground()
-    if hold:
-        shell("input", "swipe", x, y, x, y, "850")
+    if hold or pin:
+        shell("input", "swipe", x, y, x, y, "2800" if pin else "850")
     else:
         shell("input", "tap", x, y)
 
@@ -104,14 +107,68 @@ def restart():
     raise ValueError("No se confirmó una sesión nueva. No se repetirá el reinicio.")
 
 
-def capture():
+def panel_frame(read):
+    """Read a single uncompressed frame from an input-free panel client."""
+    for _ in range(64):
+        tag, w, h, _generation = struct.unpack("<4sIII", read(16))
+        if tag == b"IDSR":
+            continue
+        if tag == b"IDPW":
+            require(w, "La pantalla de iOS está apagada.")
+            continue
+        require(tag == b"IDFB" and 0 < w <= 8192 and 0 < h <= 8192 and w*h <= 4096*2160,
+                "Trama de iOS inválida.")
+        return w, h, read(w*h*4)
+    raise ValueError("El panel no envió imagen.")
+
+
+def guest_png():
+    # Do not subscribe to cursor, input, or the direct GPU display. The server
+    # sends its current guest image on connection even if no one is touching it.
+    session = generation()
+    with subprocess.Popen(["adb", "exec-out", "run-as", PKG, "toybox", "nc", "-U",
+                           "-W", "2", "-q", "1", "files/panel.sock"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as peer:
+        deadline = time.monotonic() + 6
+        def read(size):
+            out = bytearray()
+            while len(out) < size:
+                remaining = deadline - time.monotonic()
+                require(remaining > 0 and io_select.select([peer.stdout], [], [], remaining)[0],
+                        "El panel no respondió a tiempo.")
+                data = os.read(peer.stdout.fileno(), min(size - len(out), 262144))
+                require(data, "Trama de iOS incompleta.")
+                out.extend(data)
+            return out
+
+        try:
+            w, h, frame = panel_frame(read)
+        finally:
+            peer.stdout.close()
+            if peer.poll() is None:
+                peer.terminate()  # Only the short-lived local adb client we started.
+    require(generation() == session, "La sesión de iOS cambió.")
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(data, zlib.crc32(kind))))
+
+    # The panel's fourth byte is unused on some scanouts. Publish opaque pixels.
+    frame[3::4] = b"\xff" * (w*h)
+    compressed = zlib.compressobj(2)
+    rows = [compressed.compress(b"\0" + frame[i:i+w*4]) for i in range(0, len(frame), w*4)]
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", b"".join(rows) + compressed.flush()) + chunk(b"IEND", b""))
+
+
+def capture(guest=False):
     foreground()
-    data = adb("exec-out", "screencap", "-p")
+    data = guest_png() if guest else adb("exec-out", "screencap", "-p")
     foreground()
     require(data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"IEND\xaeB`\x82"), "Captura incompleta.")
     dest = Path(__file__).resolve().parents[1] / "build/infinix-16/capturas"
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-    name = dest / ("idroid-%d.png" % time.time_ns())
+    name = dest / (("ios-" if guest else "idroid-") + str(time.time_ns()) + ".png")
     with name.open("xb") as out:
         out.write(data)
     print(name)
@@ -129,8 +186,11 @@ def shortcut(action):
               "Leave iOS VIP mode", "iOS 专注模式", "退出 iOS 专注模式"),
         "b": ("Centro de control", "Control Center", "控制中心"),
     }
+    landscape = ("Poner en horizontal", "Switch to landscape", "切换至横屏")
+    portrait = ("Poner en vertical", "Switch to portrait", "切换至竖屏")
+    separate = any(n.get("content-desc") in landscape + portrait for n in grid)
     if action in commands:
-        press(select(grid, "ImageButton", commands[action], "content-desc"))
+        press(select(grid, "ImageButton", commands[action], "content-desc"), pin=action == "p" and separate)
         return
     locked = ("Desbloquear rotación", "Unlock rotation", "解除旋转锁定")
     lock = select(grid, "ImageButton", locked + ("Bloquear rotación", "Lock rotation", "锁定旋转"),
@@ -138,6 +198,20 @@ def shortcut(action):
     bounds = re.fullmatch(r"\[0,0\]\[(\d+),(\d+)\]", grid[0].get("bounds", ""))
     require(bounds, "Orientación de la ventana desconocida.")
     width, height = map(int, bounds.groups())
+    if separate and action in ("h", "v"):
+        axis = select(grid, "ImageButton", landscape + portrait, "content-desc")
+        wide = axis.get("content-desc") in portrait
+        if (action == "h") != wide:
+            press(axis)
+        elif action == "v" and lock.get("content-desc") not in locked:
+            if width > height:
+                press(axis)
+                # Do not assume the grid stayed in place across the turn.
+                axis = select(controls(), "ImageButton", portrait, "content-desc")
+                press(axis)
+            else:
+                press(lock)
+        return
     change_axis = action != "a" and (width > height) != (action == "h")
     if change_axis or (lock.get("content-desc") in locked) == (action == "a"):
         press(lock, change_axis)
@@ -148,8 +222,8 @@ def main(action):
             "Selecciona el X6878 con ANDROID_SERIAL.")
     if action == "reiniciar":
         restart()
-    elif action == "captura":
-        capture()
+    elif action in ("captura", "captura-ios"):
+        capture(action == "captura-ios")
     elif action == "panel":
         panel()
     elif action in ("h", "v", "a", "i", "s", "p", "b"):

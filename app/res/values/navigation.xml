@@ -59,5 +59,8 @@
     <string name="companion_pip_failed">Picture-in-picture is unavailable. Check the Android permission for iDroid.</string>
     <string name="companion_alarms">Sync new Apple Watch alarms</string>
     <string name="companion_alarms_detail">Restart both systems and open both alarm lists. While connected, new one-time alarms sync time, switches and deletions. Stopping one during the first minute can stop both. Snooze stays local. Both may still ring after a disconnect.</string>
-    <string name="nav_pin_detail">The pin hides system bars and FPS and directs side swipes to iOS. Tap again to restore your view. Android system gestures remain available.</string>
+    <string name="nav_pin_detail">Hide Android bars and FPS. Hold the pin for 2.5 seconds to switch. Only devices with lock task permission can restrict system navigation. Use the two panel shortcuts for iOS notifications and Control Center.</string>
+    <string name="nav_quick_guide">Hold the pin for 2.5 seconds to enter or leave VIP. Tap the lock to hold the current orientation or resume rotation. The phone icon switches between landscape and portrait in supported apps. Screenshots go to Pictures/iDroid on Android 10 and later. Hold the grid to adjust color, size and opacity. Hold power for more options.</string>
+    <string name="nav_quick_landscape">Switch to landscape</string>
+    <string name="nav_quick_portrait">Switch to portrait</string>
 </resources>

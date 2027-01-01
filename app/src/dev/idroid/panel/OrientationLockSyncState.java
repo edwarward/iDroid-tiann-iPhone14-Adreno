@@ -205,6 +205,12 @@ final class OrientationLockSyncState {
         if (currentAndroidLocked == androidLocked) {
             return noPush();  // not a change: iOS's own choice stays
         }
+        return onPanelChanged(currentAndroidLocked, orientationSettled, nowMs);
+    }
+
+    // An explicit action can undo a lock from Control Center even if the last
+    // Android value is unchanged. Keep the same readiness and echo checks.
+    Decision onPanelChanged(boolean currentAndroidLocked, boolean orientationSettled, long nowMs) {
         androidLocked = currentAndroidLocked;
         setPending(currentAndroidLocked);
         return guestReady ? push(nowMs, orientationSettled) : noPush();

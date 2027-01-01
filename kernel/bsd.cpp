@@ -3588,8 +3588,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return copy_out(a[1], &dst, sizeof dst) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
     case B_stat64: case B_lstat64: case B_stat64_extended: case B_lstat64_extended: {
-      // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also gives the
-      // file's ACL. No file here has one: its size comes back 0.
+      // _extended: (path, stat*, xsecurity*, size_t* xsecurity_size) also returns the
+      // file's stored kauth_filesec ACL when present (required by bird / libfssync).
       char gpth[path::kMax], hp[path::kMax];
       if (int e = copy_in_str(a[0], gpth, sizeof gpth)) return Sys::fail(e);
       bool follow = n == B_stat64 || n == B_stat64_extended;
@@ -3600,18 +3600,31 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::fail(e);
       if (sandbox::host_path_denied(hp, false)) return Sys::fail(d::EPERM_);
       Sys r = do_stat(hp, follow, a[1], have_st ? &st : nullptr);
-      uint64_t zero = 0;
-      if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3] &&
-          !copy_out(a[3], &zero, sizeof zero))
-        return Sys::fail(d::EFAULT_);
+      if (!r.err && (n == B_stat64_extended || n == B_lstat64_extended) && a[3]) {
+        uint64_t cap = 0;
+        if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+        uint8_t acl[d::kAclMaxSize];
+        ssize_t alen = d::get_guest_acl(hp, -1, follow, acl, sizeof acl);
+        uint64_t out_len = alen > 0 ? static_cast<uint64_t>(alen) : 0;
+        if (out_len && a[2] && cap >= out_len && !copy_out(a[2], acl, out_len))
+          return Sys::fail(d::EFAULT_);
+        if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+      }
       return r;
     }
     case B_fstat64_extended: {
       uint64_t args[2] = {a[0], a[1]};
       Sys r = bsd(c, B_fstat64, args);
-      uint64_t zero = 0;
-      if (!r.err && a[3] && !copy_out(a[3], &zero, sizeof zero))
-        return Sys::fail(d::EFAULT_);
+      if (!r.err && a[3]) {
+        uint64_t cap = 0;
+        if (!copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+        uint8_t acl[d::kAclMaxSize];
+        ssize_t alen = d::get_guest_acl(nullptr, static_cast<int>(a[0]), true, acl, sizeof acl);
+        uint64_t out_len = alen > 0 ? static_cast<uint64_t>(alen) : 0;
+        if (out_len && a[2] && cap >= out_len && !copy_out(a[2], acl, out_len))
+          return Sys::fail(d::EFAULT_);
+        if (!copy_out(a[3], &out_len, sizeof out_len)) return Sys::fail(d::EFAULT_);
+      }
       return r;
     }
     case B_fstatat64: {
