@@ -712,11 +712,22 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean panelInput(KeyEvent e) {
+        if (watch || mac || link == null || panel == null) return false;
+        if (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e)) return true;
+        // Studio's keyboard has no external device descriptor. Never redirect
+        // system buttons, the Android editor, a dialog or an unfocused panel.
+        View focus = getCurrentFocus();
+        if (tv || !resumed || !panelHasFocus() || !panel.showsIos() ||
+                (focus != null && focus != panel)) return false;
+        return link.keyboard.mirror(e, !panel.isImeOpen());
+    }
+
     @Override
     public boolean dispatchKeyShortcutEvent(KeyEvent e) {
         // Android can offer a chord here instead of dispatchKeyEvent. System-reserved
         // shortcuts that never reach this window remain Android's.
-        if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
+        if (panelInput(e)) return true;
         return super.dispatchKeyShortcutEvent(e);
     }
 
@@ -735,7 +746,7 @@ public class MainActivity extends Activity {
         }
         // A physical keyboard's Back and volume keys belong to that keyboard, not
         // the host navigation bar or the phone's volume rocker.
-        if (!watch && !mac && link != null && (gamepad.key(e) || panel.mouseKey(e) || link.keyboard.key(e))) return true;
+        if (panelInput(e)) return true;
         // Before Android 13 back is a key (from 13 on, onCreate's callback has it), with nothing
         // of the gesture before its end.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {

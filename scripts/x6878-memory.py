@@ -166,17 +166,31 @@ def parse(text):
     return rows
 
 
-def transaction(rows, targets):
+def transaction(rows, targets, session=None):
     boot, uid = rows["BOOT"]
     panel, stamp, _ = rows["panel"]
     code = [COMMON, f'launch={rows["launchd"][0]}',
             f'[ "$boot" = "{boot}" ] && [ "$uid" = "{uid}" ] && [ "$panel" = "{panel}" ] || exit 2',
             WRITE, f'(location panel {panel} {stamp}) || exit 2']
+    if session is not None:
+        if not re.fullmatch(r"[0-9]+:[0-9]+", session):
+            raise ValueError("sesión inválida")
+        code.append(f'[ "$(stat -c %i:%Z /data/user/0/$pkg/files/panel.sock)" = "{session}" ] || exit 2')
     for key, wanted in targets.items():
         args = (key, *rows[key], wanted)
         code.append("put " + " ".join(shlex.quote(x) for x in args))
     code.extend(["trap - EXIT HUP INT TERM", "echo VERIFIED", ""])
     return "\n".join(code)
+
+
+def refresh_plan(current, pid, session):
+    # ActivityManager can put the foreground panel back at 0. Never boost
+    # a background app, a different Run, or a parent during a warm restart.
+    if not re.fullmatch(r"[0-9]+:[0-9]+", session) or pid != current["panel"][0]:
+        raise ValueError("cambió la sesión del panel")
+    if current["panel"][2] != "0" or any(current[k][2] != ADJ[k] for k in ADJ if k != "panel"):
+        return {}
+    return {"panel": ADJ["panel"]}
 
 
 def restore_plan(before, current):
@@ -231,12 +245,18 @@ def run(args):
     if result.startswith("LMKD "):
         flags = result.splitlines()[0].split()[1:]
         print("lmkd swap_util_max y swap_free_low_percentage", *flags,
-              "OK" if flags == ["95", "5"] else "(revisar, sin escritura)")
+              "OK" if flags in (["100", "5"], ["95", "5"]) else "(revisar, sin escritura)")
     if "SKIP " in result:
         print("Perfil omitido:", result.splitlines()[-1])
         return 1 if args.restore or args.require_applied else 0
     current = parse(result)
     wanted = prepare_restart(current) if args.prepare_restart else TARGET
+    session = None
+    if args.refresh_panel:
+        pid, session = args.refresh_panel
+        wanted = refresh_plan(current, pid, session)
+        if not wanted:
+            return 0 if current["panel"][2] == ADJ["panel"] else 1
     if args.restore:
         name = args.restore
         if name.with_suffix(".sha256").read_text().split()[0] != hashlib.sha256(name.read_bytes()).hexdigest():
@@ -249,7 +269,7 @@ def run(args):
         return 0
     path = backup(result)
     print("Respaldo:", path.relative_to(ROOT), flush=True)
-    message = remote(transaction(current, wanted))
+    message = remote(transaction(current, wanted, session))
     if not message.endswith("VERIFIED"):
         raise RuntimeError(message)
     print("Memoria verificada", len(changes), "ajustes.")
@@ -262,6 +282,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--prepare-restart", action="store_true")
+    mode.add_argument("--refresh-panel", nargs=2, metavar=("PID", "SESSION"))
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--restore", type=Path)
     parser.add_argument("--wait", type=int, default=0)

@@ -21,11 +21,13 @@ import java.util.UUID;
 final class Keyboard {
     private static final int SLOTS = 8;
     private final PanelLink link;
+    private final MirroredKeys mirrored;
     private Slot[] slots;
     private boolean online, focused;
 
     Keyboard(PanelLink link) {
         this.link = link;
+        mirrored = new MirroredKeys((usage, down) -> link.hidKey(PanelLink.PAGE_KEYBOARD, usage, down));
     }
 
     // Usage page in the high half. Android key codes are the fallback where there is
@@ -391,12 +393,30 @@ final class Keyboard {
 
     synchronized void disconnected() {
         online = false;
+        mirrored.clear(false);
         if (slots == null) return;
         for (Slot s : slots) if (s != null) {
             s.held.clear();
             s.requested = s.locks = -1;
             closeLights(s);
         }
+    }
+
+    synchronized boolean mirror(KeyEvent e, boolean allowDown) {
+        if (!online || !focused) return false;
+        int id = e.getDeviceId();
+        if (id >= 0) {
+            InputDevice d = e.getDevice();
+            if (d == null || !d.isVirtual()) return false;
+        }
+        if (!e.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
+                !(id < 0 && e.getSource() == InputDevice.SOURCE_UNKNOWN)) return false;
+        int action = e.getAction();
+        if (action == KeyEvent.ACTION_UP) return mirrored.up(e.getKeyCode());
+        if (!allowDown || e.isCanceled()) return false;
+        if (action == KeyEvent.ACTION_MULTIPLE && e.getKeyCode() == KeyEvent.KEYCODE_UNKNOWN)
+            return mirrored.text(e.getCharacters());
+        return action == KeyEvent.ACTION_DOWN && mirrored.down(e.getKeyCode(), e.getMetaState());
     }
 
     /** Do not synthesize modifiers from getMetaState(): Android merges them across
@@ -456,6 +476,7 @@ final class Keyboard {
     synchronized void focus(boolean active) {
         if (focused == active) return;
         focused = active;
+        if (!active) mirrored.clear(online);
         if (slots == null) return;
         for (int i = 0; i < SLOTS; ++i) {
             Slot s = slots[i];

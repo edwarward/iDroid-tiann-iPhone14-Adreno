@@ -94,7 +94,20 @@ def restart():
     require(question.get("resource-id") == "android:id/message" and old == generation(),
             "Se canceló el reinicio por un cambio de estado.")
     select(dialog, "Button", ("Cancelar", "Cancel", "取消"))
-    press(select(dialog, "Button", ("Aceptar", "OK", "确定")))
+    accept = select(dialog, "Button", ("Aceptar", "OK", "确定"))
+    # Recheck after navigating the menu, before changing priority or
+    # accepting the restart. Also covers a direct invocation of this tool.
+    guard = Path(__file__).resolve().parents[1] / "work" / "iauth-guard"
+    if os.path.lexists(guard):
+        subprocess.run(["bash", Path(__file__).with_name("iauth-guard.sh")],
+                       check=True, timeout=12)
+    if os.environ.get("IDROID_RELEASE_PANEL") == "1":
+        # Drop the inherited protection only after validating the restart
+        # dialog. A launchd fork must not pass -1000 to the whole guest.
+        subprocess.run([sys.executable, "-B", Path(__file__).with_name("x6878-memory.py"),
+                        "--prepare-restart", "--wait", "4"], check=True)
+        require(old == generation(), "La sesión de iOS ya cambió.")
+    press(accept)
     for _ in range(60):
         time.sleep(1)
         try:

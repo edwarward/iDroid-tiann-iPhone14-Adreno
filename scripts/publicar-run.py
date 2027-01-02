@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Publish only the same locally tested launch scripts after an interactive Run."""
+"""Publish only reviewed source paths after a successful interactive Run."""
 import hashlib
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 
@@ -15,8 +14,15 @@ URL = "https://github.com/edwarward/iDroid-tiann-iPhone14-Adreno.git"
 CONFIRM = "Yes..."  # exact 6 chars: Y, e, s, ., ., .
 FILES = ("maestro.sh", "monitor_idroid.sh", "scripts/idroid-panel.py",
          "scripts/idroid-seguro.sh", "scripts/x6878-memory.py",
+         "scripts/iauth-guard.sh", "tests/host/test_iauth_guard.py",
          "scripts/x6878-session.py", "scripts/publicar-run.py",
-         "tests/host/test_x6878_memory.py", "tests/host/test_publicar_run.py")
+         "scripts/actualizacion-run.py", "tests/host/test_x6878_memory.py",
+         "tests/host/test_publicar_run.py", "tests/host/test_actualizacion_run.py",
+         "app/src/dev/idroid/panel/Gpu.java", "tests/android/GpuDriverTest.java",
+         "app/src/dev/idroid/panel/Keyboard.java", "app/src/dev/idroid/panel/MainActivity.java",
+         "app/src/dev/idroid/panel/MirroredKeys.java", "app/src/dev/idroid/panel/MicLink.java",
+         "kernel/proc.cpp", "kernel/reclaim.h", "tests/host/reclaimtest.cpp",
+         "tests/host/MirroredKeysTest.java")
 # No recursive adds, binaries, generated assets, logs, profiles or keys.
 PRIVATE = re.compile(
     r"(?i)(/U" r"sers/[^/\s]+/|[a-z0-9._%+-]+@(?!(?:users\.noreply\.github\.com)\b)"
@@ -64,10 +70,10 @@ def validate():
     for name in FILES:
         if name.endswith(".sh"):
             subprocess.run(["bash", "-n", name], cwd=ROOT, check=True)
-        else:
+        elif name.endswith(".py"):
             compile((ROOT / name).read_bytes(), name, "exec")
     for test in FILES:
-        if test.startswith("tests/"):
+        if test.startswith("tests/") and test.endswith(".py"):
             subprocess.run([sys.executable, "-B", test], cwd=ROOT, check=True,
                            stdin=subprocess.DEVNULL, timeout=30, capture_output=True)
     git("diff", "--check", "HEAD", "--", *FILES)
@@ -83,7 +89,7 @@ def publish(expected):
     if not names:
         print("Sin cambios nuevos en los archivos de Run.")
         return
-    print("Solo arranque, monitor y pruebas en edwarward/iDroid-tiann-iPhone14-Adreno · main")
+    print("Solo código y pruebas en edwarward/iDroid-tiann-iPhone14-Adreno · main")
     print("\n".join("  " + n for n in sorted(names)))
     if input("¿Actualizar GitHub? Escribe Yes... para publicar o Enter para cancelar [No] ") != CONFIRM:
         print("GitHub sin cambios.")
@@ -108,33 +114,6 @@ def publish(expected):
     require(git("ls-remote", "--exit-code", "--heads", "edwarward", "refs/heads/main").split()
             == [commit, "refs/heads/main"], "falta confirmar el remoto")
     print("GitHub verificado en main", commit[:12])
-    upload_release_apk()
-
-
-def upload_release_apk():
-    apk = ROOT / "build/apk/idroid.apk"
-    if not apk.is_file():
-        print("Release APK omitido: no existe build/apk/idroid.apk.")
-        return
-    gh = shutil.which("gh")
-    if not gh:
-        print("Release APK omitido: gh CLI no está instalado en este Mac.")
-        return
-    auth = subprocess.run([gh, "auth", "status"], stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, timeout=15)
-    if auth.returncode != 0:
-        print("Release APK omitido: gh CLI no está autenticado.")
-        return
-    latest = subprocess.run([gh, "release", "view", "--repo", REPO, "--json", "tagName", "-q", ".tagName"],
-                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
-    if latest.returncode != 0 or not latest.stdout.strip():
-        print("Release APK omitido: no se encontró un release existente en", REPO)
-        return
-    tag = latest.stdout.strip()
-    subprocess.run([gh, "release", "upload", tag, str(apk), "--clobber", "--repo", REPO],
-                   check=True, stdin=subprocess.DEVNULL, timeout=180)
-    print("Release APK actualizado en", REPO, "tag", tag)
-
 
 if __name__ == "__main__":
     try:

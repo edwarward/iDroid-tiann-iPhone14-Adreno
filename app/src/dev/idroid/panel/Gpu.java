@@ -166,10 +166,10 @@ final class Gpu {
         }
 
         DriverPolicy(Device device, DriverMode driver, TurnipMode turnip, File home) {
-            // Use the panel link for phone composition. Keep Metal available to
-            // applications and avoid presenting the tiled backboardd target.
-            this(device, driver, turnip, device == Device.PHONE ||
-                    (device != Device.MAC && new File(home, "gpu-apps-only").exists()));
+            // SpringBoard's snapshots and the App Library backdrop are consumed
+            // by backboardd. Let the probe select one compositor for both.
+            this(device, driver, turnip, device != Device.MAC &&
+                    new File(home, "gpu-apps-only").exists());
         }
     }
 
@@ -257,8 +257,6 @@ final class Gpu {
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
-                } else if (device == Device.PHONE) {
-                    Collections.addAll(cmd, "--mode", PHONE_DISPLAY.mode());
                 } else if (drawn != null) {
                     Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {

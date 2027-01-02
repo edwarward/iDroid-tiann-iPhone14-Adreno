@@ -159,6 +159,15 @@ public class GpuDriverTest {
     }
 
     private static void checkAdapterCompositor(File home, File log) throws Exception {
+        // A phone with the system Vulkan driver used to be unconditionally
+        // demoted to apps-only even when the full driver accepted the device.
+        Gpu.DriverPolicy system = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.SYSTEM,
+                Gpu.TurnipMode.UBWC, home);
+        List<Gpu.Attempt> options = Gpu.attempts(system.device, Arrays.asList(Gpu.Driver.SYSTEM),
+                true, system.appsOnly);
+        checkAttempt(options.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        if (!Gpu.supportsRenderBoxGpu(options.get(0)))
+            throw new AssertionError("full phone compositor must allow RenderBox");
         Gpu.DriverPolicy policy = new Gpu.DriverPolicy(Device.PHONE, Gpu.DriverMode.AUTO, Gpu.TurnipMode.SAFE, home);
         Gpu.Attempt adapter = new Gpu.Attempt(Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         if (adapter.effectiveProbe(Device.PHONE, policy.appsOnly, log, 0) != Gpu.Probe.APPS)

@@ -30,10 +30,10 @@ class PublicarRunTest(unittest.TestCase):
                 with mock.patch("builtins.input", return_value=ans):
                     MOD["publish"]("f" * 64)
 
-    def test_release_upload_skips_when_gh_missing(self):
-        with mock.patch("shutil.which", return_value=None):
-            MOD["upload_release_apk"]()
-
+    def test_only_reviewed_run_paths(self):
+        for name in MOD["FILES"]:
+            self.assertTrue(name.endswith((".py", ".sh", ".java", ".cpp", ".h")))
+            self.assertFalse(name.startswith(("work/", "build/")))
 
 if __name__ == "__main__":
     unittest.main()

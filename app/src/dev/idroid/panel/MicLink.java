@@ -194,6 +194,36 @@ final class MicLink {
         return null;
     }
 
+    // A device can provide the built-in microphone but reject the optional
+    // speech-recognition preset. Keep the HAL's exact format on both paths.
+    private AudioRecord openRecorder() throws IOException, InterruptedException {
+        int min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        if (min <= 0) throw new IOException("48 kHz PCM input unavailable");
+        for (int source : new int[]{MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                                    MediaRecorder.AudioSource.MIC}) {
+            if (worker != Thread.currentThread() || !enabled(panel)) throw new InterruptedException();
+            AudioRecord candidate = null;
+            boolean started = false;
+            try {
+                candidate = new AudioRecord(source, 48000, AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 7680));
+                if (candidate.getState() != AudioRecord.STATE_INITIALIZED) continue;
+                if (worker != Thread.currentThread() || !enabled(panel)) throw new InterruptedException();
+                candidate.startRecording();
+                if (candidate.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                    started = true;
+                    return candidate;
+                }
+            } catch (IllegalArgumentException | IllegalStateException unavailable) {
+                Log.w("MicLink", "Input preset unavailable: " + source);
+            } finally {
+                if (!started && candidate != null) candidate.release();
+            }
+        }
+        throw new IOException("AudioRecord did not start");
+    }
+
     private void serveDemand() throws Exception {
         FileDescriptor demand = null, pcm = null;
         AudioRecord recorder = null;
@@ -243,15 +273,9 @@ final class MicLink {
                     // 上一段录音结束时宿主可能已多送了几帧，不能带入下一段。
                     read(pcm, requests);
                     fade = 0;
-                    int min = AudioRecord.getMinBufferSize(48000, AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT);
-                    recorder = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 48000,
-                            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, 7680));
-                    if (worker != Thread.currentThread() || !enabled(panel)) return;
+                    recorder = openRecorder();
+                    if (worker != Thread.currentThread()) return;
                     nextCheck = SystemClock.elapsedRealtime() + 100;
-                    recorder.startRecording();
-                    if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING)
-                        throw new IOException("AudioRecord did not start");
                     echo = echoCanceller(recorder);
                 }
                 // 设备暂时没有数据时也要响应失焦和客体停止录音，不能阻塞在 read。
@@ -283,7 +307,9 @@ final class MicLink {
                     if (worker != Thread.currentThread()) return;
                     try {
                         int prefix = fade == 0 ? lead : 0;
-                        Os.write(pcm, data, lead - prefix, prefix + n * 4);
+                        int written = Os.write(pcm, data, lead - prefix, prefix + n * 4);
+                        if (written <= prefix) continue;
+                        if (fade == 0) Log.i("MicLink", "Guest requested input, PCM delivered");
                         fade = Math.min(48, fade + n);
                     }
                     catch (ErrnoException e) { if (e.errno != OsConstants.EAGAIN) throw e; }
